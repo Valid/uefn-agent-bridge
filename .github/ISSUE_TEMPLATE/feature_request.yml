@@ -1,0 +1,27 @@
+name: Feature request
+description: A command, alias or workflow the bridge should support
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What you want to automate
+      description: The editor task, in plain words. Example, "set the team of every spawn pad in the level".
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How you do it today
+      description: By hand in the editor, with `exec`, through Epic's MCP, or not at all.
+  - type: textarea
+    id: api
+    attributes:
+      label: API or toolset it would use
+      description: The `unreal.*` API or Epic toolset name, if you know it. Say if you confirmed it works in UEFN and in which version.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contributing
+      options:
+        - label: I would like to open a pull request for this
