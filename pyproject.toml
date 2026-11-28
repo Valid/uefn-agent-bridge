@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uefn-agent-bridge"
+version = "0.8.0"
+description = "Control Unreal Editor for Fortnite (UEFN) from AI agents, scripts and CI"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "Valid"}]
+keywords = ["uefn", "fortnite", "unreal", "mcp", "ai-agents", "verse"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.urls]
+Homepage = "https://github.com/Valid/uefn-agent-bridge"
+Source = "https://github.com/Valid/uefn-agent-bridge"
+Issues = "https://github.com/Valid/uefn-agent-bridge/issues"
+Discord = "https://discord.gg/fchq"
+
+[project.scripts]
+uefn-agent-bridge = "uefn_agent_bridge.cli:main"
+
+[tool.setuptools]
+package-dir = {"uefn_agent_bridge" = "uefn_agent_bridge", "uefn_agent_bridge.bridge" = "bridge"}
+packages = ["uefn_agent_bridge", "uefn_agent_bridge.bridge"]
+
+[tool.setuptools.package-data]
+"uefn_agent_bridge.bridge" = ["release.json"]
