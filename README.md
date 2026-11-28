@@ -74,6 +74,21 @@ The bridge accepts only a loopback MCP endpoint. To use a different loopback por
 
 You can also manage Epic's server from the UEFN console with `ModelContextProtocol.StartServer [port]`, `ModelContextProtocol.StopServer`, and `ModelContextProtocol.RefreshTools`.
 
+### Install with pip
+
+```bash
+pip install uefn-agent-bridge
+uefn-agent-bridge install "C:/path/to/MyProject" --auto-start
+```
+
+Restart UEFN after installing, then check the connection:
+
+```bash
+uefn-agent-bridge status
+```
+
+Omit `--auto-start` to run the bridge manually in step 4. The installer copies the packaged, digest-checked bridge files into your project's `Content/Python/bridge/` folder.
+
 ### 4. Run the bridge
 
 In UEFN, choose `Tools > Execute Python Script` and select `bridge/server.py`.
@@ -188,6 +203,8 @@ A command that outlives its deadline keeps running in the editor, and its result
 
 ```python
 from bridge.client import UEFNBridge
+# After pip installation, you can instead use:
+# from uefn_agent_bridge import UEFNBridge
 
 ue = UEFNBridge()
 print(ue.status())
@@ -469,6 +486,12 @@ bridge/
   updates.py           Update check and verified install
   release.json         Published version and file digests (tools/write_release_manifest.py)
 
+uefn_agent_bridge/
+  __init__.py           Importable client package and version
+  cli.py                Installer, status, and call command
+
+pyproject.toml          Setuptools packaging and console entry point
+
 examples/
   hybrid_routing.py    Read-only routing and discovery example
   verse_devices.py     Placed Verse device workflow
@@ -502,6 +525,8 @@ RULES.md               LLM context and operating rules
 - UEFN 42.40 asks two new questions that block the editor: an "Unreal Editor Security" trust prompt when a project opens, and a toast asking to enable Python Editor Scripting locally. The bridge cannot start until Python is enabled; Epic's MCP tool `ValkyrieToolset.ValkyriePythonToolset.EnablePythonInUEFN` (`EnablePythonForMainProject` on 43.00) turns it on without the GUI.
 
 ## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [good first issues](https://github.com/Valid/uefn-agent-bridge/labels/good%20first%20issue) to get started.
 
 To add a direct Python command:
 

@@ -1,0 +1,45 @@
+name: Bug report
+description: Something the bridge did wrong or did not do
+labels: ["bug"]
+body:
+  - type: input
+    id: bridge-version
+    attributes:
+      label: Bridge version
+      description: The `bridge_version` field from the `status` command, or the version in the Output Log.
+      placeholder: "0.8.0"
+    validations:
+      required: true
+  - type: input
+    id: uefn-version
+    attributes:
+      label: UEFN version
+      placeholder: "43.00"
+    validations:
+      required: true
+  - type: textarea
+    id: request
+    attributes:
+      label: Request you sent
+      description: The JSON body or client call.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: response
+    attributes:
+      label: Response you got
+      description: The full envelope, including `route` and `outcome_unknown` if present. Remove anything private.
+      render: json
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Output Log lines
+      description: Lines starting with `[Bridge` around the time of the call.
+      render: text

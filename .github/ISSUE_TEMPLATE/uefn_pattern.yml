@@ -1,0 +1,24 @@
+name: UEFN API pattern
+description: An editor API that works, breaks or changed in UEFN, for RULES.md
+labels: ["rules", "documentation"]
+body:
+  - type: input
+    id: uefn-version
+    attributes:
+      label: UEFN version you confirmed it in
+      placeholder: "43.00"
+    validations:
+      required: true
+  - type: textarea
+    id: pattern
+    attributes:
+      label: Pattern
+      description: The working code, or the API that UEFN strips or renamed, with the error it gives.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Why it matters
+      description: What an agent gets wrong without this.
