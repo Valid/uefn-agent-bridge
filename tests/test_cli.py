@@ -155,6 +155,53 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("JSON object", error)
 
+    def test_call_reads_inline_file_and_stdin_params(self):
+        params = {"code": "print('caf\u00e9')\nprint('done')", "limit": 3}
+        path = Path(self.tmp.name) / "params with spaces.json"
+        # Windows PowerShell can write UTF-8 files with a BOM.
+        path.write_text(json.dumps(params, ensure_ascii=False), encoding="utf-8-sig")
+        for source in (json.dumps(params), "@" + str(path), "-"):
+            with self.subTest(source=source), mock.patch.object(cli, "UEFNBridge") as bridge:
+                bridge.return_value.run.return_value = {"answer": 42}
+                with mock.patch.object(cli.sys, "stdin", io.StringIO(json.dumps(params))):
+                    code, output, error = self.run_cli("call", "exec", source)
+                self.assertEqual((code, error), (0, ""))
+                self.assertEqual(json.loads(output), {"answer": 42})
+                bridge.return_value.run.assert_called_once_with("exec", timeout_s=0, **params)
+
+    def test_call_rejects_bad_params_before_connecting(self):
+        path = Path(self.tmp.name) / "bad.json"
+        for text in ("[1]", "null", "{bad"):
+            path.write_text(text, encoding="utf-8")
+            for source in (text, "@" + str(path), "-"):
+                with self.subTest(text=text, source=source), mock.patch.object(cli, "UEFNBridge") as bridge:
+                    with mock.patch.object(cli.sys, "stdin", io.StringIO(text)):
+                        code, output, error = self.run_cli("call", "exec", source)
+                    self.assertEqual((code, output), (2, ""))
+                    self.assertIn("JSON object", error)
+                    bridge.assert_not_called()
+
+    def test_call_reports_missing_or_unreadable_param_input(self):
+        missing = Path(self.tmp.name) / "missing.json"
+        for source, patcher in (
+            ("@" + str(missing), mock.patch.object(cli.sys, "stdin", io.StringIO())),
+            ("-", mock.patch.object(cli.sys, "stdin", **{"read.side_effect": OSError("read failed")})),
+        ):
+            with self.subTest(source=source), patcher, mock.patch.object(cli, "UEFNBridge") as bridge:
+                code, output, error = self.run_cli("call", "exec", source)
+            self.assertEqual((code, output), (2, ""))
+            self.assertIn("Cannot read PARAMS_JSON", error)
+            bridge.assert_not_called()
+
+    def test_call_reports_invalid_utf8_param_file(self):
+        path = Path(self.tmp.name) / "bad-encoding.json"
+        path.write_bytes(b'{"code": "\xff"}')
+        with mock.patch.object(cli, "UEFNBridge") as bridge:
+            code, output, error = self.run_cli("call", "exec", "@" + str(path))
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("Cannot read PARAMS_JSON", error)
+        bridge.assert_not_called()
+
     def test_connection_and_bridge_errors(self):
         with mock.patch.object(cli.UEFNBridge, "status", side_effect=ConnectionFailed("not running")):
             code, _, error = self.run_cli("status")
