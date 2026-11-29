@@ -147,7 +147,8 @@ def main(argv: list[str] | None = None) -> int:
     status.add_argument("--port", type=int, default=9210)
     call = commands.add_parser("call", help="run a bridge command")
     call.add_argument("bridge_command", metavar="COMMAND")
-    call.add_argument("params_json", metavar="PARAMS_JSON", nargs="?", default="{}")
+    call.add_argument("params_json", metavar="PARAMS_JSON", nargs="?", default="{}",
+                      help="JSON object, @path to a UTF-8 JSON file, or - for stdin")
     call.add_argument("--host", default="127.0.0.1")
     call.add_argument("--port", type=int, default=9210)
     call.add_argument("--timeout", type=float, default=0)
@@ -163,7 +164,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.command == "call":
         try:
-            params = json.loads(args.params_json)
+            source = args.params_json
+            if source.startswith("@"):
+                source = Path(source[1:]).read_text(encoding="utf-8-sig")
+            elif source == "-":
+                source = sys.stdin.read().removeprefix("\ufeff")
+            params = json.loads(source)
+        except (OSError, UnicodeError) as exc:
+            print(f"Cannot read PARAMS_JSON: {exc}", file=sys.stderr)
+            return 2
         except json.JSONDecodeError as exc:
             print(f"PARAMS_JSON must be a JSON object: {exc}", file=sys.stderr)
             return 2
