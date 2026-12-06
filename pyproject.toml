@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uefn-agent-bridge"
-version = "0.8.0"
+version = "0.8.1"
 description = "Control Unreal Editor for Fortnite (UEFN) from AI agents, scripts and CI"
 readme = "README.md"
 requires-python = ">=3.10"

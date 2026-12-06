@@ -92,7 +92,7 @@ MAX_REQUEST_BYTES = 16 * 1024 * 1024
 POLL_SLEEP_S = 0.015           # ~66 Hz polling
 HISTORY_CAP = 500              # max entries in command history
 LOG_CAP = 300                  # max log ring entries
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 EXEC_QUIET_BUDGET_S = 120.0    # exec: Python with no sign of work for this long is stopped
 EXEC_MAX_BUDGET_S = 86400.0
 EXEC_LONG_NATIVE_S = 1.0       # a native call this long counts as work, whatever it is
@@ -544,6 +544,122 @@ def _pick_local_route(candidates: List[Tuple[str, str]]) -> Tuple[str, str]:
     return candidates[0]
 
 
+# Build Verse Code under every UEFN build's toolset names.
+_VERSE_BUILD_ROUTES = frozenset(route_candidates(*TOOLSET_ROUTES["verse.build"]))
+_LSP_SEVERITIES = {1: "error", 2: "warning", 3: "information", 4: "hint"}
+
+
+class _VerseBuildAllResult:
+    """``VerseSourceEditorSubsystem.build_all()``'s VerseBuildResult, read
+    like a Toolset Registry async result (``is_complete``, ``error``, ``value``).
+
+    ``value`` is ``{"diagnostics": [...], "error_count": n, "builder": ...}``:
+    the diagnostics JSON from ``get_value_as_json_string()`` with numeric
+    (LSP) severities named, so callers read errors the same way as BuildAll's.
+    """
+
+    def __init__(self, result: Any) -> None:
+        self._result = result
+
+    @property
+    def is_complete(self) -> bool:
+        return bool(self._result.is_complete)
+
+    @property
+    def error(self) -> str:
+        try:
+            error = getattr(self._result, "error", "")
+        except Exception:
+            return ""
+        return str(error) if error else ""
+
+    @property
+    def value(self) -> dict:
+        getter = getattr(self._result, "get_value_as_json_string", None)
+        raw = getter() if callable(getter) else getattr(self._result, "value", "")
+        text = str(raw or "").strip()
+        parsed = json.loads(text) if text else []
+        diagnostics = parsed
+        if isinstance(parsed, dict):
+            for key in ("diagnostics", "Diagnostics", "messages", "errors"):
+                if isinstance(parsed.get(key), list):
+                    diagnostics = parsed[key]
+                    break
+        if not isinstance(diagnostics, list):
+            diagnostics = [diagnostics]
+        errors = 0
+        named = []
+        for item in diagnostics:
+            if isinstance(item, dict):
+                severity = item.get("severity")
+                if isinstance(severity, int) and not isinstance(severity, bool):
+                    item = dict(item, severity=_LSP_SEVERITIES.get(severity, str(severity)))
+                severity_name = str(item.get("severity", "")).lower()
+                if "error" in severity_name or "fatal" in severity_name:
+                    errors += 1
+            named.append(item)
+        return {
+            "diagnostics": named,
+            "error_count": errors,
+            "builder": "VerseSourceEditorSubsystem.build_all",
+        }
+
+
+class _PendingVerseBuildAll(_PendingRegistryCall):
+    """A ``build_all()`` Verse build, polled on editor ticks like a registry call."""
+
+    def poll(self) -> Optional[Any]:
+        response = super().poll()
+        if isinstance(response, dict):
+            response["route"] = "verse_source_subsystem"
+        return response
+
+
+def _verse_build_without_toolset(
+    candidates: List[Tuple[str, str]],
+) -> Optional[_PendingRegistryCall]:
+    """Build Verse with the editor's VerseSourceEditorSubsystem when no Verse
+    build toolset is registered.
+
+    UEFN 44.00 registers no VerseToolset (under either name), and its MCP
+    server has none either, so BuildAll fails with "Toolset
+    'VerseToolset.VerseToolset' not found". The editor still builds through
+    ``unreal.VerseSourceEditorSubsystem.build_all()``. Returns None (the
+    toolset route stays) when a candidate toolset is exposed or the
+    subsystem is missing.
+    """
+    try:
+        schemas = _get_local_toolset_schemas()
+        if any(_exposes(schemas, toolset, tool) for toolset, tool in candidates):
+            return None
+    except Exception:
+        pass  # No readable registry: the subsystem is still the editor's own build.
+    subsystem_class = getattr(unreal, "VerseSourceEditorSubsystem", None)
+    get_subsystem = getattr(unreal, "get_editor_subsystem", None)
+    if subsystem_class is None or not callable(get_subsystem):
+        return None
+    try:
+        subsystem = get_subsystem(subsystem_class)
+    except Exception:
+        return None
+    build_all = getattr(subsystem, "build_all", None) if subsystem is not None else None
+    if not callable(build_all):
+        return None
+    try:
+        result = build_all()
+    except Exception as exc:
+        raise _RegistryOutcomeUnknown(
+            f"VerseSourceEditorSubsystem.build_all() failed: {exc}"
+        ) from exc
+    if result is None:
+        raise _RegistryOutcomeUnknown(
+            "VerseSourceEditorSubsystem.build_all() returned no build result"
+        )
+    return _PendingVerseBuildAll(
+        _VerseBuildAllResult(result), "VerseSourceEditorSubsystem", "build_all", {}
+    )
+
+
 def _listed_toolset_names(listing: Any) -> List[str]:
     items = listing.get("toolsets", []) if isinstance(listing, dict) else listing
     if not isinstance(items, list):
@@ -606,6 +722,10 @@ def _start_local_tool_call(
     candidates = route_candidates(toolset_name, tool_name) if tool_name else []
     if len(candidates) > 1:
         toolset_name, tool_name = _pick_local_route(candidates)
+    if (toolset_name, tool_name) in _VERSE_BUILD_ROUTES:
+        built = _verse_build_without_toolset(candidates or [(toolset_name, tool_name)])
+        if built is not None:
+            return built
     try:
         if tool_name is None or not is_tool_allowed(toolset_name, tool_name):
             raise _LocalRegistryUnavailable(

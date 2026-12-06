@@ -96,7 +96,7 @@ In UEFN, choose `Tools > Execute Python Script` and select `bridge/server.py`.
 The Output Log should include:
 
 ```text
-[Bridge 12:34:56] Bridge v0.8.0 listening on http://127.0.0.1:9210
+[Bridge 12:34:56] Bridge v0.8.1 listening on http://127.0.0.1:9210
 [Bridge 12:34:56] 92 commands registered
 ```
 
@@ -113,6 +113,8 @@ Every request follows a deterministic route:
 | 1 | `python` | Existing bridge commands for actors, assets, levels, materials, viewport control, and placed Verse-device inspection |
 | 2 | `toolset_registry` | Epic creator-exposed toolsets called directly inside UEFN, without MCP transport overhead |
 | 3 | `mcp` | Official loopback UEFN MCP when the requested capability or local registry is unavailable before dispatch |
+
+`verse.build` has one more route, `verse_source_subsystem`: on UEFN 44.00, which registers no Verse toolset under either name, it builds with the editor's own `VerseSourceEditorSubsystem.build_all()` and returns `{"diagnostics": [...], "error_count": n, "builder": "VerseSourceEditorSubsystem.build_all"}`, with LSP severities named (`error`, `warning`, ...).
 
 Named direct commands never detour through MCP. The 71 friendly aliases and `toolsets.*` commands try the local Toolset Registry first. The `mcp.*` commands explicitly bypass local routing for diagnostics or compatibility testing.
 

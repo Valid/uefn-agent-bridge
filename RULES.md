@@ -342,7 +342,10 @@ stopping server can omit `route` because no command was dispatched:
 }
 ```
 
-Possible routes are `python`, `toolset_registry`, and `mcp`. An MCP fallback
+Possible routes are `python`, `toolset_registry`, and `mcp`, plus
+`verse_source_subsystem` for `verse.build` on UEFN 44.00, which registers no Verse
+toolset: the bridge then builds with `VerseSourceEditorSubsystem.build_all()` and
+returns `diagnostics` (severities named) and `error_count`. An MCP fallback
 also reports `fallback_reason`. If a dispatched mutation times out or the
 client cannot determine its result, the failure includes:
 
