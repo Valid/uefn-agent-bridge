@@ -52,6 +52,10 @@ not UI automation.
 
 ## Environment
 
+The external `uefn-agent-bridge call COMMAND PARAMS_JSON` CLI accepts inline JSON,
+`@path/to/params.json` (UTF-8, optional BOM), or `-` (stdin). Each must contain a
+JSON object. Use file or stdin input for multiline code instead of shell escaping.
+
 - Python **3.11** (embedded in UEFN, no pip, no venv, stdlib only)
 - The `unreal` module is always available inside the editor
 - All `unreal.*` calls **must** run on the main editor thread
