@@ -4,7 +4,7 @@
     "client.py": "3d89de148e855acf11cf996986e1a1cc8750249a2b48d26c4057aa6939ac9d88",
     "mcp_client.py": "af9c8601114fe0aff5c2b63c9a66f710ffc217a1bfc7372d27a0ed045bc2851a",
     "routes.py": "97e6b3894309172d339d16b7120f2e10ac9381c8dcd94db7495e1e1fa8122660",
-    "server.py": "5da472bc115d179449f9711f15164ece87bf4c2aeda76b7243daa47498c8b245",
+    "server.py": "97ee87c6ddfec72d8d7a20d070f5e7f270dc48230c9fff9f6e772541aaf43c43",
     "startup.py": "6702c38060cbadfb146956a1b4eca181fdf66a6199e5d13b2616eacc4dbdf713",
     "uefn_policy_44_10.py": "2ddb3b3b35b1ac70bf8b1c7fc67440734a7982874fe7d645b04ab427721b1327",
     "uefn_tool_policy.py": "0880093bb2c8e0968ed90ef1c965ed0106b080cbeb4868abd199aac4fbbea5e3",

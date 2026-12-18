@@ -162,6 +162,23 @@ class VerseBuildAllFallbackTests(unittest.TestCase):
         self.assertEqual(FakeRegistry.calls, [("VerseToolset.VerseToolset", "BuildAll", {})])
         self.assertEqual(pending.poll()["route"], "toolset_registry")
 
+    def test_old_build_name_runs_the_44_subsystem_build_tool(self):
+        FakeRegistry.registered.add("SolarisEditor.VerseSourceEditorSubsystem")
+        FakeRegistry.schemas.append({
+            "name": "SolarisEditor.VerseSourceEditorSubsystem",
+            "version": "1.0",
+            "tools": [{"name": "BuildAll", "inputSchema": {"type": "object"}}],
+        })
+
+        pending = server._start_local_tool_call("VerseToolset.VerseToolset", "BuildAll", {})
+
+        self.assertIsInstance(pending, server._PendingRegistryCall)
+        self.assertNotIsInstance(pending, server._PendingVerseBuildAll)
+        self.assertEqual(self.subsystem.calls, 0)
+        self.assertEqual(
+            FakeRegistry.calls, [("SolarisEditor.VerseSourceEditorSubsystem", "BuildAll", {})]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

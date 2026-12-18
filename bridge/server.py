@@ -582,7 +582,12 @@ def _pick_local_route(candidates: List[Tuple[str, str]]) -> Tuple[str, str]:
 
 
 # Build Verse Code under every UEFN build's toolset names.
-_VERSE_BUILD_ROUTES = frozenset((c.toolset, c.tool) for c in alias_candidates("verse.build"))
+# Newest build first (44.x VerseSourceEditorSubsystem.BuildAll), so a caller naming
+# any of them gets the build tool this editor exposes.
+_VERSE_BUILD_CANDIDATES = list(dict.fromkeys(
+    (c.toolset, c.tool) for c in alias_candidates("verse.build")
+))
+_VERSE_BUILD_ROUTES = frozenset(_VERSE_BUILD_CANDIDATES)
 _LSP_SEVERITIES = {1: "error", 2: "warning", 3: "information", 4: "hint"}
 
 
@@ -762,7 +767,11 @@ def _start_local_tool_call(
     if len(candidates) > 1:
         toolset_name, tool_name = _pick_local_route(candidates)
     if (toolset_name, tool_name) in _VERSE_BUILD_ROUTES:
-        built = _verse_build_without_toolset(list(_VERSE_BUILD_ROUTES))
+        # Every build route names the same build: on 44.x a caller's VerseToolset
+        # BuildAll runs as VerseSourceEditorSubsystem.BuildAll.
+        toolset_name, tool_name = _pick_local_route(_VERSE_BUILD_CANDIDATES)
+        candidates = list(_VERSE_BUILD_CANDIDATES)  # MCP may list another build route
+        built = _verse_build_without_toolset(_VERSE_BUILD_CANDIDATES)
         if built is not None:
             return built
     try:
