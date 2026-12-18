@@ -446,7 +446,7 @@ expects a plain string.
 
 The `widgets.*` aliases wrap Epic's `UMGToolSet`, `VerseFieldsToolset` and
 `MVVMToolset`, which build a UMG screen, give it Verse fields and bind them.
-Facts below were checked on UEFN 42.40 (CL 59247843). On 43.00, `widgets.describe` is gone
+Facts below were checked on UEFN 42.40 (CL 59247843). On 43.00 and 44.10, `widgets.describe` is gone
 (Epic removed `GetWidgetDescription`) and `AssetToolset.SaveAsset` with
 `{"assetPath": "/Mount/Folder/UW_Menu"}` replaces `save_assets`.
 
@@ -475,7 +475,7 @@ Facts below were checked on UEFN 42.40 (CL 59247843). On 43.00, `widgets.describ
   check the project's asset digest for the fields before writing Verse.
 - **`save_assets` with an empty list saves every unsaved asset in the
   project.** `toolsets.call` and `mcp.call` refuse an empty or missing
-  `asset_paths` unless the request sets `"allow_save_all": true`.
+  `asset_paths`, or a missing or blank `assetPath` for `SaveAsset`, unless the request sets `"allow_save_all": true`.
 - Only the editor panels can set the number each button sends on a shared
   event (`Param0` in View Bindings), conversion-function values, `message`
   field defaults and animation keyframes: list those for the user.
@@ -489,12 +489,18 @@ Facts below were checked on UEFN 42.40 (CL 59247843). On 43.00, `widgets.describ
 
 ### Generic creator-toolset commands
 
-Local routing is pinned to the exact creator-exposed policy of each supported
-build: `UEFN-v42.40-CL-59247843` (29 toolsets, 386 tools) and
-`UEFN-v43.00-CL-59596594` (54 toolsets, 819 tools). A tool runs locally only
-when a snapshot lists it and the running editor exposes it. Epic's
-`ProgrammaticToolset` (`execute_tool_script`) and 43.00's `PythonScriptingTools`
-are left out on purpose.
+Local routing requires a live registry match and a policy entry from
+`UEFN-v42.40-CL-59247843` (29 toolsets, 386 tools),
+`UEFN-v43.00-CL-59596594` (54 toolsets, 819 tools) or
+`UEFN-v44.10-CL-61568780` (106 toolsets, 1,646 tools). Explicit denials
+include `ProgrammaticToolset` and `PythonScriptingTools.execute_python`.
+
+Check `status.routing.editor` for the build, registry fingerprint, policy
+match and unresolved or retired aliases. On 44.x, aliases try
+`VerseSourceEditorSubsystem`, `CreativeDeviceSubsystem`,
+`SceneGraphEditorSubsystem` and `WidgetBlueprintEditorSubsystem` first.
+Device placement falls back to `LevelToolset.AddToSceneFromAsset`, and
+device and component properties fall back to `ObjectToolset`.
 
 UEFN 43.00 renamed the toolsets the aliases use: `VerseToolset.VerseToolset`,
 `ValkyrieFortniteToolset.SessionToolset`, `ValkyrieFortniteToolset.DeviceToolset`,

@@ -8,7 +8,8 @@ local registry capability is unavailable.
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+import json
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 try:
     from .uefn_tool_policy import (
@@ -107,96 +108,336 @@ LEGACY_TOOL_ROUTES: Dict[ToolRoute, ToolRoute] = {
 }
 
 
-# Friendly bridge aliases for the UEFN-specific tools (42 in v42, plus the
-# tools 43.00 added), plus the widget tools a UMG screen needs (widget tree,
-# Verse fields and view bindings; see "Widget Blueprints and Verse UI" in
-# RULES.md). The other generic toolsets remain available through toolsets.call
-# without inflating the command list or forcing schema discovery into every
-# agent context.
+class RouteCandidate(NamedTuple):
+    toolset: str
+    tool: str
+    adapter: Optional[str] = None
+
+
+CDS = "CreativeDeviceTools.CreativeDeviceSubsystem"
+OBJ = "EditorToolset.ObjectToolset"
+LVL = "EditorToolset.LevelToolset"
+SG = "EntityEditor.SceneGraphEditorSubsystem"
+VS = "SolarisEditor.VerseSourceEditorSubsystem"
+WB = "UMGEditor.WidgetBlueprintEditorSubsystem"
+
+RETIRED_ALIASES: Dict[str, str] = {
+    "widgets.describe": "UEFN 43 and 44 have no GetWidgetDescription. Use widgets.tree "
+                        "or EditorToolset.ObjectToolset ListProperties on the widget.",
+}
+
+
+def _rename(args: dict, old: str, new: str) -> None:
+    if old in args and new not in args:
+        args[new] = args.pop(old)
+
+
+def _device_path(tool: str, args: dict) -> None:
+    for key in ("device", "sourceDevice", "targetDevice"):
+        _rename(args, key, key + "Path")
+
+
+def _object_instance(tool: str, args: dict) -> None:
+    for key in ("device", "component", "object"):
+        _rename(args, key, "instance")
+
+
+def _object_get(tool: str, args: dict) -> None:
+    _object_instance(tool, args)
+    _rename(args, "propertyNames", "properties")
+    if "properties" not in args and isinstance(args.get("propertyName"), str):
+        args["properties"] = [args.pop("propertyName")]
+
+
+def _object_set(tool: str, args: dict) -> None:
+    _object_instance(tool, args)
+    if "values" not in args and "propertyName" in args and "value" in args:
+        value = args.pop("value")
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                pass  # Plain text is a property value too.
+        args["values"] = {args.pop("propertyName"): value}
+    if isinstance(args.get("values"), (dict, list)):
+        args["values"] = json.dumps(args["values"], allow_nan=False)
+
+
+_VERSE_DEFAULTS = {
+    "WriteFile": {"bCreateIfMissing": True},
+    "ListFiles": {"bRecursive": False},
+    "Delete": {"bRecursive": False},
+    "Copy": {"bRecursive": False},
+    "SearchFiles": {"bRegex": False, "bCaseSensitive": False, "pathGlob": "**/*.verse"},
+}
+
+
+def _verse_defaults(tool: str, args: dict) -> None:
+    if tool == "SearchFiles":
+        _rename(args, "query", "pattern")
+    for key, value in _VERSE_DEFAULTS.get(tool, {}).items():
+        args.setdefault(key, value)
+
+
+ARGUMENT_ADAPTERS = {
+    "device_path": _device_path,
+    "object_instance": _object_instance,
+    "object_get": _object_get,
+    "object_set": _object_set,
+    "verse_defaults": _verse_defaults,
+}
+
+
+def adapt_arguments(name: Optional[str], tool: str, args: dict) -> dict:
+    adapted = args.copy()
+    if name is not None:
+        if name not in ARGUMENT_ADAPTERS:
+            raise ValueError(f"Unknown argument adapter: {name}")
+        ARGUMENT_ADAPTERS[name](tool, adapted)
+    return adapted
+
+
+# Prefer 44.x subsystems. Generic object and level tools come last because
+# older editors also expose them but handle Verse fields better via dedicated tools.
+ALIAS_ROUTES: Dict[str, Tuple[RouteCandidate, ...]] = {
+    "uefn.python_enabled": (RouteCandidate(_PYTHON_TOOLSET, "IsPythonReadyForMainProject"),),
+    "uefn.enable_python": (RouteCandidate(_PYTHON_TOOLSET, "EnablePythonForMainProject"),),
+
+    "verse.write_file": (
+        RouteCandidate(VS, "WriteFile", "verse_defaults"),
+        RouteCandidate(_VERSE_TOOLSET, "WriteFile"),
+    ),
+    "verse.replace": (
+        RouteCandidate(VS, "Replace", "verse_defaults"),
+        RouteCandidate(_VERSE_TOOLSET, "Replace"),
+    ),
+    "verse.read_file": (
+        RouteCandidate(VS, "ReadFile", "verse_defaults"),
+        RouteCandidate(_VERSE_TOOLSET, "ReadFile"),
+    ),
+    "verse.move": (
+        RouteCandidate(VS, "Move", "verse_defaults"),
+        RouteCandidate(_VERSE_TOOLSET, "Move"),
+    ),
+    "verse.list_files": (
+        RouteCandidate(VS, "ListFiles", "verse_defaults"),
+        RouteCandidate(_VERSE_TOOLSET, "ListFiles"),
+    ),
+    "verse.grep": (
+        RouteCandidate(VS, "SearchFiles", "verse_defaults"),
+        RouteCandidate(_VERSE_TOOLSET, "Grep"),
+    ),
+    "verse.delete": (
+        RouteCandidate(VS, "Delete", "verse_defaults"),
+        RouteCandidate(_VERSE_TOOLSET, "Delete"),
+    ),
+    "verse.create_directory": (
+        RouteCandidate(VS, "CreateDirectory", "verse_defaults"),
+        RouteCandidate(_VERSE_TOOLSET, "CreateDirectory"),
+    ),
+    "verse.copy": (
+        RouteCandidate(VS, "Copy", "verse_defaults"),
+        RouteCandidate(_VERSE_TOOLSET, "Copy"),
+    ),
+    "verse.file_tree": (
+        RouteCandidate(VS, "FileTree", "verse_defaults"),
+        RouteCandidate(_VERSE_TOOLSET, "FileTree"),
+    ),
+    "verse.build": (
+        RouteCandidate(VS, "BuildAll", "verse_defaults"),
+        RouteCandidate(_VERSE_TOOLSET, "BuildAll"),
+    ),
+
+    "session.stop": (RouteCandidate(_SESSION_TOOLSET, "StopSession"),),
+    "session.stop_game": (RouteCandidate(_SESSION_TOOLSET, "StopGame"),),
+    "session.start": (RouteCandidate(_SESSION_TOOLSET, "StartSession"),),
+    "session.start_game": (RouteCandidate(_SESSION_TOOLSET, "StartGame"),),
+    "session.push_changes": (RouteCandidate(_SESSION_TOOLSET, "PushChanges"),),
+    "session.status": (RouteCandidate(_SESSION_TOOLSET, "GetSessionStatus"),),
+    "session.game_state": (RouteCandidate(_SESSION_TOOLSET, "GetGameState"),),
+    "session.client_log": (RouteCandidate(_SESSION_TOOLSET, "GetClientLogEntries"),),
+    "session.verse_output": (RouteCandidate(_SESSION_TOOLSET, "GetVerseOutput"),),
+
+    "devices.set_property": (
+        RouteCandidate(_DEVICE_TOOLSET, "SetDeviceProperty"),
+        RouteCandidate(OBJ, "SetProperties", "object_set"),
+    ),
+    "devices.remove_event_binding": (
+        RouteCandidate(CDS, "RemoveEventBinding", "device_path"),
+        RouteCandidate(_DEVICE_TOOLSET, "RemoveEventBinding"),
+    ),
+    "devices.place": (
+        RouteCandidate(_DEVICE_TOOLSET, "PlaceDevice"),
+        RouteCandidate(LVL, "AddToSceneFromAsset"),
+    ),
+    "devices.list_event_bindings": (
+        RouteCandidate(CDS, "ListEventBindings", "device_path"),
+        RouteCandidate(_DEVICE_TOOLSET, "ListEventBindings"),
+    ),
+    "devices.list_properties": (
+        RouteCandidate(_DEVICE_TOOLSET, "ListDeviceProperties"),
+        RouteCandidate(OBJ, "ListProperties", "object_instance"),
+    ),
+    "devices.list_assets": (
+        RouteCandidate(CDS, "ListDeviceAssets"),
+        RouteCandidate(_DEVICE_TOOLSET, "ListDeviceAssets"),
+    ),
+    "devices.get_properties": (
+        RouteCandidate(_DEVICE_TOOLSET, "GetDeviceProperties"),
+        RouteCandidate(OBJ, "GetProperties", "object_get"),
+    ),
+    "devices.get_binding_options": (
+        RouteCandidate(CDS, "GetBindingOptions", "device_path"),
+        RouteCandidate(_DEVICE_TOOLSET, "GetBindingOptions"),
+    ),
+    "devices.add_event_binding": (
+        RouteCandidate(CDS, "AddEventBinding", "device_path"),
+        RouteCandidate(_DEVICE_TOOLSET, "AddEventBinding"),
+    ),
+    "devices.list_classic_options": (
+        RouteCandidate(CDS, "ListClassicDeviceOptions", "device_path"),
+        RouteCandidate(_DEVICE_TOOLSET, "ListClassicDeviceOptions"),
+    ),
+    "devices.get_classic_option_values": (
+        RouteCandidate(CDS, "GetClassicDeviceOptionValues", "device_path"),
+        RouteCandidate(_DEVICE_TOOLSET, "GetClassicDeviceOptionValues"),
+    ),
+    "devices.set_classic_option": (
+        RouteCandidate(CDS, "SetClassicDeviceOption", "device_path"),
+        RouteCandidate(_DEVICE_TOOLSET, "SetClassicDeviceOption"),
+    ),
+
+    "entities.set_transform": (
+        RouteCandidate(SG, "SetEntityTransform"),
+        RouteCandidate(_ENTITY_TOOLSET, "SetEntityTransform"),
+    ),
+    "entities.set_component_property": (
+        RouteCandidate(_ENTITY_TOOLSET, "SetComponentProperty"),
+        RouteCandidate(OBJ, "SetProperties", "object_set"),
+    ),
+    "entities.remove_component": (
+        RouteCandidate(SG, "RemoveComponent"),
+        RouteCandidate(_ENTITY_TOOLSET, "RemoveComponent"),
+    ),
+    "entities.list_classes": (
+        RouteCandidate(SG, "ListEntityClasses"),
+        RouteCandidate(_ENTITY_TOOLSET, "ListEntityClasses"),
+    ),
+    "entities.list_component_properties": (
+        RouteCandidate(_ENTITY_TOOLSET, "ListComponentProperties"),
+        RouteCandidate(OBJ, "ListProperties", "object_instance"),
+    ),
+    "entities.list_component_classes": (
+        RouteCandidate(SG, "ListComponentClasses"),
+        RouteCandidate(_ENTITY_TOOLSET, "ListComponentClasses"),
+    ),
+    "entities.get_transform": (
+        RouteCandidate(SG, "GetEntityTransform"),
+        RouteCandidate(_ENTITY_TOOLSET, "GetEntityTransform"),
+    ),
+    "entities.get_components": (
+        RouteCandidate(SG, "GetComponents"),
+        RouteCandidate(_ENTITY_TOOLSET, "GetComponents"),
+    ),
+    "entities.get_component_property": (
+        RouteCandidate(_ENTITY_TOOLSET, "GetComponentProperty"),
+        RouteCandidate(OBJ, "GetProperties", "object_get"),
+    ),
+    "entities.find": (
+        RouteCandidate(SG, "ListEntities"),
+        RouteCandidate(_ENTITY_TOOLSET, "FindEntities"),
+    ),
+    "entities.delete": (
+        RouteCandidate(SG, "DeleteEntity"),
+        RouteCandidate(_ENTITY_TOOLSET, "DeleteEntity"),
+    ),
+    "entities.create": (
+        RouteCandidate(SG, "CreateEntity"),
+        RouteCandidate(_ENTITY_TOOLSET, "CreateEntity"),
+    ),
+    "entities.add_component": (
+        RouteCandidate(SG, "AddComponent"),
+        RouteCandidate(_ENTITY_TOOLSET, "AddComponent"),
+    ),
+
+    "widgets.list_blueprints": (
+        RouteCandidate(WB, "ListWidgetBlueprints"),
+        RouteCandidate(_UMG_TOOLSET, "ListWidgetBlueprints"),
+    ),
+    "widgets.list_classes": (
+        RouteCandidate(WB, "ListWidgetClasses"),
+        RouteCandidate(_UMG_TOOLSET, "ListWidgetClasses"),
+    ),
+    "widgets.class_info": (
+        RouteCandidate(WB, "GetWidgetClassInfo"),
+        RouteCandidate(_UMG_TOOLSET, "GetWidgetClassInfo"),
+    ),
+    "widgets.describe": (RouteCandidate(_UMG_TOOLSET, "GetWidgetDescription"),),
+    "widgets.tree": (
+        RouteCandidate(WB, "GetWidgets"),
+        RouteCandidate(_UMG_TOOLSET, "GetWidgets"),
+    ),
+    "widgets.named_slots": (
+        RouteCandidate(WB, "GetNamedSlots"),
+        RouteCandidate(_UMG_TOOLSET, "GetNamedSlots"),
+    ),
+    "widgets.create_blueprint": (
+        RouteCandidate(WB, "CreateWidgetBlueprint"),
+        RouteCandidate(_UMG_TOOLSET, "CreateWidgetBlueprint"),
+    ),
+    "widgets.compile": (
+        RouteCandidate(WB, "CompileWidgetBlueprint"),
+        RouteCandidate(_UMG_TOOLSET, "CompileWidgetBlueprint"),
+    ),
+    "widgets.add": (
+        RouteCandidate(WB, "CreateAndAddWidget"),
+        RouteCandidate(_UMG_TOOLSET, "AddWidget"),
+    ),
+    "widgets.remove": (
+        RouteCandidate(WB, "RemoveWidget"),
+        RouteCandidate(_UMG_TOOLSET, "RemoveWidget"),
+    ),
+    "widgets.rename": (
+        RouteCandidate(WB, "RenameWidget"),
+        RouteCandidate(_UMG_TOOLSET, "RenameWidget"),
+    ),
+    "widgets.move": (
+        RouteCandidate(WB, "MoveWidget"),
+        RouteCandidate(_UMG_TOOLSET, "MoveWidget"),
+    ),
+    "widgets.wrap": (
+        RouteCandidate(WB, "WrapWidgets"),
+        RouteCandidate(_UMG_TOOLSET, "WrapWidgets"),
+    ),
+    "widgets.replace_with_template": (
+        RouteCandidate(WB, "ReplaceWidgetWithTemplate"),
+        RouteCandidate(_UMG_TOOLSET, "ReplaceWidgetWithTemplate"),
+    ),
+    "widgets.set_named_slot_content": (
+        RouteCandidate(WB, "SetNamedSlotContent"),
+        RouteCandidate(_UMG_TOOLSET, "SetNamedSlotContent"),
+    ),
+
+    "widgets.verse_field_types": (RouteCandidate(_VERSE_FIELDS_TOOLSET, "GetSupportedVerseFieldTypes"),),
+    "widgets.verse_fields": (RouteCandidate(_VERSE_FIELDS_TOOLSET, "ListVerseFields"),),
+    "widgets.add_verse_field": (RouteCandidate(_VERSE_FIELDS_TOOLSET, "AddVerseField"),),
+    "widgets.duplicate_verse_field": (RouteCandidate(_VERSE_FIELDS_TOOLSET, "DuplicateVerseField"),),
+    "widgets.edit_verse_field": (RouteCandidate(_VERSE_FIELDS_TOOLSET, "EditVerseField"),),
+    "widgets.remove_verse_field": (RouteCandidate(_VERSE_FIELDS_TOOLSET, "RemoveVerseField"),),
+    "widgets.bind_verse_field": (RouteCandidate(_VERSE_FIELDS_TOOLSET, "BindWidgetPropertyToVerseField"),),
+
+    "widgets.view_bindings": (RouteCandidate(_MVVM_TOOLSET, "ListWidgetViewBindings"),),
+    "widgets.view_events": (RouteCandidate(_MVVM_TOOLSET, "ListWidgetViewEvents"),),
+    "widgets.bindable_properties": (RouteCandidate(_MVVM_TOOLSET, "ListBindableWidgetProperties"),),
+    "widgets.conversion_functions": (RouteCandidate(_MVVM_TOOLSET, "ListConversionFunctions"),),
+    "widgets.create_view_binding": (RouteCandidate(_MVVM_TOOLSET, "CreateViewBinding"),),
+    "widgets.create_view_event_binding": (RouteCandidate(_MVVM_TOOLSET, "CreateViewEventBinding"),),
+    "widgets.remove_view_binding": (RouteCandidate(_MVVM_TOOLSET, "RemoveWidgetViewBinding"),),
+}
+
+
 TOOLSET_ROUTES: Dict[str, ToolRoute] = {
-    "uefn.python_enabled": (_PYTHON_TOOLSET, "IsPythonReadyForMainProject"),
-    "uefn.enable_python": (_PYTHON_TOOLSET, "EnablePythonForMainProject"),
-
-    "verse.write_file": (_VERSE_TOOLSET, "WriteFile"),
-    "verse.replace": (_VERSE_TOOLSET, "Replace"),
-    "verse.read_file": (_VERSE_TOOLSET, "ReadFile"),
-    "verse.move": (_VERSE_TOOLSET, "Move"),
-    "verse.list_files": (_VERSE_TOOLSET, "ListFiles"),
-    "verse.grep": (_VERSE_TOOLSET, "Grep"),
-    "verse.delete": (_VERSE_TOOLSET, "Delete"),
-    "verse.create_directory": (_VERSE_TOOLSET, "CreateDirectory"),
-    "verse.copy": (_VERSE_TOOLSET, "Copy"),
-    "verse.file_tree": (_VERSE_TOOLSET, "FileTree"),
-    "verse.build": (_VERSE_TOOLSET, "BuildAll"),
-
-    "session.stop": (_SESSION_TOOLSET, "StopSession"),
-    "session.stop_game": (_SESSION_TOOLSET, "StopGame"),
-    "session.start": (_SESSION_TOOLSET, "StartSession"),
-    "session.start_game": (_SESSION_TOOLSET, "StartGame"),
-    "session.push_changes": (_SESSION_TOOLSET, "PushChanges"),
-    "session.status": (_SESSION_TOOLSET, "GetSessionStatus"),
-    "session.game_state": (_SESSION_TOOLSET, "GetGameState"),
-    "session.client_log": (_SESSION_TOOLSET, "GetClientLogEntries"),
-    "session.verse_output": (_SESSION_TOOLSET, "GetVerseOutput"),
-
-    "devices.set_property": (_DEVICE_TOOLSET, "SetDeviceProperty"),
-    "devices.remove_event_binding": (_DEVICE_TOOLSET, "RemoveEventBinding"),
-    "devices.place": (_DEVICE_TOOLSET, "PlaceDevice"),
-    "devices.list_event_bindings": (_DEVICE_TOOLSET, "ListEventBindings"),
-    "devices.list_properties": (_DEVICE_TOOLSET, "ListDeviceProperties"),
-    "devices.list_assets": (_DEVICE_TOOLSET, "ListDeviceAssets"),
-    "devices.get_properties": (_DEVICE_TOOLSET, "GetDeviceProperties"),
-    "devices.get_binding_options": (_DEVICE_TOOLSET, "GetBindingOptions"),
-    "devices.add_event_binding": (_DEVICE_TOOLSET, "AddEventBinding"),
-    "devices.list_classic_options": (_DEVICE_TOOLSET, "ListClassicDeviceOptions"),
-    "devices.get_classic_option_values": (_DEVICE_TOOLSET, "GetClassicDeviceOptionValues"),
-    "devices.set_classic_option": (_DEVICE_TOOLSET, "SetClassicDeviceOption"),
-
-    "entities.set_transform": (_ENTITY_TOOLSET, "SetEntityTransform"),
-    "entities.set_component_property": (_ENTITY_TOOLSET, "SetComponentProperty"),
-    "entities.remove_component": (_ENTITY_TOOLSET, "RemoveComponent"),
-    "entities.list_classes": (_ENTITY_TOOLSET, "ListEntityClasses"),
-    "entities.list_component_properties": (_ENTITY_TOOLSET, "ListComponentProperties"),
-    "entities.list_component_classes": (_ENTITY_TOOLSET, "ListComponentClasses"),
-    "entities.get_transform": (_ENTITY_TOOLSET, "GetEntityTransform"),
-    "entities.get_components": (_ENTITY_TOOLSET, "GetComponents"),
-    "entities.get_component_property": (_ENTITY_TOOLSET, "GetComponentProperty"),
-    "entities.find": (_ENTITY_TOOLSET, "FindEntities"),
-    "entities.delete": (_ENTITY_TOOLSET, "DeleteEntity"),
-    "entities.create": (_ENTITY_TOOLSET, "CreateEntity"),
-    "entities.add_component": (_ENTITY_TOOLSET, "AddComponent"),
-
-    "widgets.list_blueprints": (_UMG_TOOLSET, "ListWidgetBlueprints"),
-    "widgets.list_classes": (_UMG_TOOLSET, "ListWidgetClasses"),
-    "widgets.class_info": (_UMG_TOOLSET, "GetWidgetClassInfo"),
-    "widgets.describe": (_UMG_TOOLSET, "GetWidgetDescription"),
-    "widgets.tree": (_UMG_TOOLSET, "GetWidgets"),
-    "widgets.named_slots": (_UMG_TOOLSET, "GetNamedSlots"),
-    "widgets.create_blueprint": (_UMG_TOOLSET, "CreateWidgetBlueprint"),
-    "widgets.compile": (_UMG_TOOLSET, "CompileWidgetBlueprint"),
-    "widgets.add": (_UMG_TOOLSET, "AddWidget"),
-    "widgets.remove": (_UMG_TOOLSET, "RemoveWidget"),
-    "widgets.rename": (_UMG_TOOLSET, "RenameWidget"),
-    "widgets.move": (_UMG_TOOLSET, "MoveWidget"),
-    "widgets.wrap": (_UMG_TOOLSET, "WrapWidgets"),
-    "widgets.replace_with_template": (_UMG_TOOLSET, "ReplaceWidgetWithTemplate"),
-    "widgets.set_named_slot_content": (_UMG_TOOLSET, "SetNamedSlotContent"),
-
-    "widgets.verse_field_types": (_VERSE_FIELDS_TOOLSET, "GetSupportedVerseFieldTypes"),
-    "widgets.verse_fields": (_VERSE_FIELDS_TOOLSET, "ListVerseFields"),
-    "widgets.add_verse_field": (_VERSE_FIELDS_TOOLSET, "AddVerseField"),
-    "widgets.duplicate_verse_field": (_VERSE_FIELDS_TOOLSET, "DuplicateVerseField"),
-    "widgets.edit_verse_field": (_VERSE_FIELDS_TOOLSET, "EditVerseField"),
-    "widgets.remove_verse_field": (_VERSE_FIELDS_TOOLSET, "RemoveVerseField"),
-    "widgets.bind_verse_field": (_VERSE_FIELDS_TOOLSET, "BindWidgetPropertyToVerseField"),
-
-    "widgets.view_bindings": (_MVVM_TOOLSET, "ListWidgetViewBindings"),
-    "widgets.view_events": (_MVVM_TOOLSET, "ListWidgetViewEvents"),
-    "widgets.bindable_properties": (_MVVM_TOOLSET, "ListBindableWidgetProperties"),
-    "widgets.conversion_functions": (_MVVM_TOOLSET, "ListConversionFunctions"),
-    "widgets.create_view_binding": (_MVVM_TOOLSET, "CreateViewBinding"),
-    "widgets.create_view_event_binding": (_MVVM_TOOLSET, "CreateViewEventBinding"),
-    "widgets.remove_view_binding": (_MVVM_TOOLSET, "RemoveWidgetViewBinding"),
+    alias: (routes[0].toolset, routes[0].tool) for alias, routes in ALIAS_ROUTES.items()
 }
 
 
@@ -252,6 +493,8 @@ SLOW_TOOL_DEADLINES_S: Dict[ToolRoute, float] = {
     (_SESSION_TOOLSET, "StartGame"): 180.0,
     (_SESSION_TOOLSET, "StopGame"): 120.0,
     (_SESSION_TOOLSET, "PushChanges"): 600.0,
+    (VS, "BuildAll"): 600.0,
+    (WB, "CompileWidgetBlueprint"): 120.0,
     (_VERSE_TOOLSET, "BuildAll"): 600.0,
     (_UMG_TOOLSET, "CompileWidgetBlueprint"): 120.0,
 }
@@ -263,8 +506,12 @@ def default_deadline_s(command: str, params: Optional[dict] = None, fallback: fl
     Friendly aliases and ``toolsets.call``/``mcp.call`` naming a slow native
     tool get that tool's deadline; everything else gets ``fallback``.
     """
-    route = TOOLSET_ROUTES.get(command)
-    if route is None and command in ("toolsets.call", "mcp.call") and isinstance(params, dict):
+    for candidate in alias_candidates(command):
+        route = (candidate.toolset, candidate.tool)
+        if route in SLOW_TOOL_DEADLINES_S:
+            return SLOW_TOOL_DEADLINES_S[route]
+    route = None
+    if command in ("toolsets.call", "mcp.call") and isinstance(params, dict):
         toolset = params.get("toolset_name")
         # Qualified names ("Toolset.Tool") are accepted like short ones.
         tool = short_tool_name(toolset, params.get("tool_name"))
@@ -303,3 +550,14 @@ def route_candidates(toolset_name: str, tool_name: str) -> List[ToolRoute]:
         if name and (name, tool_name) not in candidates:
             candidates.append((name, tool_name))
     return candidates
+
+
+def alias_candidates(alias: str) -> List[RouteCandidate]:
+    """Expand each ordered capability to its equivalent names on older builds."""
+    result = []
+    for candidate in ALIAS_ROUTES.get(alias, ()):
+        for toolset, tool in route_candidates(candidate.toolset, candidate.tool):
+            expanded = RouteCandidate(toolset, tool, candidate.adapter)
+            if expanded not in result:
+                result.append(expanded)
+    return result

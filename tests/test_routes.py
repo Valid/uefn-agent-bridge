@@ -2,18 +2,29 @@
 
 from __future__ import annotations
 
+import json
+import os
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from bridge.routes import (
+    ALIAS_ROUTES,
     PYTHON_COMMANDS,
     READ_ONLY_TOOL_ROUTES,
+    RETIRED_ALIASES,
     TOOLSET_ROUTES,
     UEFN_EXPOSED_TOOLSETS,
+    adapt_arguments,
+    alias_candidates,
+    default_deadline_s,
     is_tool_allowed,
+    route_candidates,
     short_tool_name,
 )
-from bridge.routes import default_deadline_s, route_candidates
 from bridge.uefn_tool_policy import (
+    DENIED_TOOLS,
+    DENIED_TOOLSETS,
     CREATOR_EXPOSED_TOOLSET_COUNT,
     CREATOR_EXPOSED_TOOL_COUNT,
     CREATOR_EXPOSED_TOOLS,
@@ -75,7 +86,7 @@ class RouteTests(unittest.TestCase):
             ("VerseFieldsToolset.VerseFieldsToolset", "GetSupportedVerseFieldTypes"),
         )
         self.assertEqual(
-            TOOLSET_ROUTES["widgets.tree"], ("UMGToolSet.UMGToolSet", "GetWidgets")
+            TOOLSET_ROUTES["widgets.tree"], ("UMGEditor.WidgetBlueprintEditorSubsystem", "GetWidgets")
         )
         self.assertEqual(
             TOOLSET_ROUTES["widgets.view_bindings"],
@@ -109,10 +120,15 @@ class Uefn43RenameTests(unittest.TestCase):
                     (len(snapshot), sum(len(tools) for tools in snapshot.values())),
                     POLICY_SNAPSHOT_COUNTS[revision],
                 )
-        self.assertEqual(UEFN_TOOL_POLICY_REVISION, "UEFN-v43.00-CL-59596594")
+        self.assertEqual(UEFN_TOOL_POLICY_REVISION, "UEFN-v44.10-CL-61568780")
 
-    def test_aliases_name_the_43_toolsets(self):
-        self.assertEqual(TOOLSET_ROUTES["verse.build"], ("VerseToolset.VerseToolset", "BuildAll"))
+    def test_aliases_reach_the_43_toolsets(self):
+        self.assertEqual(
+            [c[:2] for c in alias_candidates("verse.build")],
+            [("SolarisEditor.VerseSourceEditorSubsystem", "BuildAll"),
+             ("VerseToolset.VerseToolset", "BuildAll"),
+             ("ValkyrieToolset.VerseToolset", "BuildAll")],
+        )
         self.assertEqual(
             TOOLSET_ROUTES["session.status"],
             ("ValkyrieFortniteToolset.SessionToolset", "GetSessionStatus"),
@@ -133,9 +149,9 @@ class Uefn43RenameTests(unittest.TestCase):
         current = POLICY_SNAPSHOTS["UEFN-v43.00-CL-59596594"]
         for alias, route in TOOLSET_ROUTES.items():
             with self.subTest(alias=alias):
-                candidates = route_candidates(*route)
+                candidates = [c[:2] for c in alias_candidates(alias)]
                 self.assertEqual(candidates[0], route)
-                in_43 = route[1] in current.get(route[0], ())
+                in_43 = any(tool in current.get(toolset, ()) for toolset, tool in candidates)
                 in_42 = any(tool in legacy.get(toolset, ()) for toolset, tool in candidates)
                 # Every alias works on at least one pinned build.
                 self.assertTrue(in_43 or in_42)
@@ -166,7 +182,10 @@ class Uefn43RenameTests(unittest.TestCase):
         self.assertEqual(default_deadline_s("verse.build"), 600.0)
 
     def test_scripting_toolsets_stay_out_of_43_policy(self):
-        self.assertNotIn("editor_toolset.toolsets.python_scripting.PythonScriptingTools", CREATOR_EXPOSED_TOOLS)
+        self.assertNotIn(
+            "editor_toolset.toolsets.python_scripting.PythonScriptingTools",
+            POLICY_SNAPSHOTS["UEFN-v43.00-CL-59596594"],
+        )
         self.assertNotIn("editor_toolset.toolsets.programmatic.ProgrammaticToolset", CREATOR_EXPOSED_TOOLS)
 
 
@@ -191,6 +210,139 @@ class UnscopedSaveGuardTests(unittest.TestCase):
     def test_other_tools_are_untouched(self):
         check_unscoped_save(_ASSET_TOOLS, "is_dirty", {})
         check_unscoped_save("UMGToolSet.UMGToolSet", "CompileWidgetBlueprint", {})
+
+
+# Resolved at ab6e5fb, before the 44.x routes.
+_RESOLVED_42 = set("""
+devices.add_event_binding devices.get_binding_options devices.get_properties
+devices.list_assets devices.list_event_bindings devices.list_properties
+devices.place devices.remove_event_binding devices.set_property
+entities.add_component entities.create entities.delete
+entities.find entities.get_component_property entities.get_components
+entities.get_transform entities.list_classes entities.list_component_classes
+entities.list_component_properties entities.remove_component entities.set_component_property
+entities.set_transform session.client_log session.game_state
+session.push_changes session.start session.start_game
+session.status session.stop session.stop_game
+uefn.enable_python uefn.python_enabled verse.build
+verse.copy verse.create_directory verse.delete
+verse.grep verse.list_files verse.move
+verse.read_file verse.replace verse.write_file
+widgets.add widgets.add_verse_field widgets.bind_verse_field
+widgets.bindable_properties widgets.class_info widgets.compile
+widgets.conversion_functions widgets.create_blueprint widgets.create_view_binding
+widgets.create_view_event_binding widgets.describe widgets.duplicate_verse_field
+widgets.edit_verse_field widgets.list_blueprints widgets.list_classes
+widgets.move widgets.named_slots widgets.remove
+widgets.remove_verse_field widgets.remove_view_binding widgets.rename
+widgets.replace_with_template widgets.set_named_slot_content widgets.tree
+widgets.verse_field_types widgets.verse_fields widgets.view_bindings
+widgets.view_events widgets.wrap
+""".split())
+_REPO = Path(__file__).resolve().parents[1]
+_DUMP = Path(os.environ.get(
+    "UEFN_4410_DUMP",
+    _REPO.parent.parent.parent / "Pandora-Agent/tasks" / _REPO.name / "artifacts/bridge-plan/probe_4410_full.json",
+))
+
+
+class CapabilityTests(unittest.TestCase):
+    def test_snapshot_coverage(self):
+        self.assertEqual(len(ALIAS_ROUTES), 76)
+        self.assertEqual(set(RETIRED_ALIASES), {"widgets.describe"})
+        for revision, snapshot in POLICY_SNAPSHOTS.items():
+            resolved = {
+                alias for alias in ALIAS_ROUTES
+                if any(c.tool in snapshot.get(c.toolset, ()) for c in alias_candidates(alias))
+            }
+            if "42.40" in revision:
+                self.assertLessEqual(_RESOLVED_42, resolved)
+            else:
+                self.assertEqual(set(ALIAS_ROUTES) - resolved, set(RETIRED_ALIASES))
+
+    @unittest.skipUnless(_DUMP.exists(), "44.10 live registry dump unavailable")
+    def test_live_schema_accepts_adapted_keys(self):
+        tools = {
+            (s["name"], short_tool_name(s["name"], t["name"])): t
+            for s in json.loads(_DUMP.read_text(encoding="utf-8"))["schemas"] for t in s["tools"]
+        }
+        for alias, candidates in ALIAS_ROUTES.items():
+            if alias in RETIRED_ALIASES:
+                continue
+            with self.subTest(alias=alias):
+                c = next(c for c in candidates if c[:2] in tools)
+                args = {}
+                if c.adapter == "device_path":
+                    args = ({"sourceDevice": "/a", "targetDevice": "/b"}
+                            if c.tool in ("AddEventBinding", "RemoveEventBinding") else {"device": "/a"})
+                elif c.adapter and c.adapter.startswith("object_"):
+                    args["component" if alias.startswith("entities.") else "device"] = {"refPath": "/a"}
+                    if c.adapter == "object_get":
+                        args["propertyNames"] = ["A"]
+                    if c.adapter == "object_set":
+                        args.update(propertyName="A", value="true")
+                elif alias == "verse.grep":
+                    args["query"] = "foo"
+                adapted = adapt_arguments(c.adapter, c.tool, args)
+                self.assertLessEqual(adapted.keys(), tools[c[:2]]["inputSchema"].get("properties", {}).keys())
+
+    def test_renames_and_collisions(self):
+        for adapter, pairs in (
+            ("device_path", {"device": "devicePath", "sourceDevice": "sourceDevicePath",
+                             "targetDevice": "targetDevicePath"}),
+            ("object_instance", dict.fromkeys(["device", "component", "object"], "instance")),
+            ("object_get", {"propertyNames": "properties"}),
+            ("verse_defaults", {"query": "pattern"}),
+        ):
+            for old, new in pairs.items():
+                args = {old: "a"}
+                result = adapt_arguments(adapter, "SearchFiles", args)
+                self.assertEqual(result[new], "a")
+                self.assertNotIn(old, result)
+                self.assertEqual(args, {old: "a"})
+                args[new] = "b"
+                self.assertLessEqual(args.items(), adapt_arguments(adapter, "SearchFiles", args).items())
+        self.assertEqual(adapt_arguments("object_get", "", {"propertyName": "A"}), {"properties": ["A"]})
+        with self.assertRaises(ValueError):
+            adapt_arguments("missing", "", {})
+
+    def test_set_properties_encodes_nested_values(self):
+        for value, expected in (("true", True), ("text", "text"), (3, 3), ('{"x":1}', {"x": 1})):
+            result = adapt_arguments("object_set", "", {"propertyName": "LogJumps", "value": value})
+            self.assertEqual(result, {"values": json.dumps({"LogJumps": expected})})
+        for values in ({"A": 1}, [2]):
+            args = {"values": values, "propertyName": "B", "value": 3}
+            self.assertEqual(adapt_arguments("object_set", "", args), dict(args, values=json.dumps(values)))
+
+    def test_verse_defaults(self):
+        for tool, defaults in {
+            "WriteFile": {"bCreateIfMissing": True},
+            "ListFiles": {"bRecursive": False},
+            "Copy": {"bRecursive": False},
+            "Delete": {"bRecursive": False},
+            "SearchFiles": {"bRegex": False, "bCaseSensitive": False, "pathGlob": "**/*.verse"},
+            "BuildAll": {},
+        }.items():
+            self.assertEqual(adapt_arguments("verse_defaults", tool, {}), defaults)
+            explicit = dict.fromkeys(defaults, "explicit")
+            self.assertEqual(adapt_arguments("verse_defaults", tool, explicit), explicit)
+
+    def test_denials_override_snapshot(self):
+        python = "editor_toolset.toolsets.python_scripting.PythonScriptingTools"
+        self.assertFalse(is_tool_allowed(python, "execute_python"))
+        for tool in ("get_symbol", "search_symbols", "read_me"):
+            self.assertTrue(is_tool_allowed(python, tool))
+        for name, tool in list(DENIED_TOOLS) + [(n, "Example") for n in DENIED_TOOLSETS]:
+            with mock.patch.dict(CREATOR_EXPOSED_TOOLS, {name: {tool}}):
+                self.assertFalse(is_tool_allowed(name, name + "." + tool))
+
+    def test_save_asset_requires_path(self):
+        name = "EditorToolset.AssetToolset"
+        for args in (None, {}, {"assetPath": " "}, {"assetPath": []}):
+            with self.assertRaises(ValueError):
+                check_unscoped_save(name, name + ".SaveAsset", args)
+        check_unscoped_save(name, "SaveAsset", {"assetPath": "/Game/A"})
+        check_unscoped_save(name, "SaveAsset", {}, allow_save_all=True)
 
 
 if __name__ == "__main__":

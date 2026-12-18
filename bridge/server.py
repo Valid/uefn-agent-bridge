@@ -16,6 +16,7 @@ Docs & source: https://github.com/Valid/uefn-agent-bridge
 from __future__ import annotations
 
 import functools
+import hashlib
 import io
 import ipaddress
 import json
@@ -56,26 +57,35 @@ import unreal
 
 try:
     from .routes import (
+        RETIRED_ALIASES,
         TOOLSET_ROUTES,
         UEFN_EXPOSED_TOOLSETS,
+        ToolRoute,
+        adapt_arguments,
+        alias_candidates,
         default_deadline_s,
         is_tool_allowed,
         route_candidates,
         short_tool_name,
     )
-    from .uefn_tool_policy import UEFN_TOOL_POLICY_REVISION, check_unscoped_save
+    from .uefn_tool_policy import POLICY_SNAPSHOTS, UEFN_TOOL_POLICY_REVISION, check_unscoped_save
     from . import updates
 except ImportError:
     # Execute Python Script loads this file outside the bridge package.
     from routes import (  # type: ignore
+        RETIRED_ALIASES,
         TOOLSET_ROUTES,
         UEFN_EXPOSED_TOOLSETS,
+        ToolRoute,
+        adapt_arguments,
+        alias_candidates,
         default_deadline_s,
         is_tool_allowed,
         route_candidates,
         short_tool_name,
     )
     from uefn_tool_policy import (  # type: ignore
+        POLICY_SNAPSHOTS,
         UEFN_TOOL_POLICY_REVISION,
         check_unscoped_save,
     )
@@ -92,7 +102,7 @@ MAX_REQUEST_BYTES = 16 * 1024 * 1024
 POLL_SLEEP_S = 0.015           # ~66 Hz polling
 HISTORY_CAP = 500              # max entries in command history
 LOG_CAP = 300                  # max log ring entries
-VERSION = "0.8.1"
+VERSION = "0.9.0"
 EXEC_QUIET_BUDGET_S = 120.0    # exec: Python with no sign of work for this long is stopped
 EXEC_MAX_BUDGET_S = 86400.0
 EXEC_LONG_NATIVE_S = 1.0       # a native call this long counts as work, whatever it is
@@ -138,6 +148,7 @@ _mcp_url: str = DEFAULT_MCP_URL
 _mcp_client: Any = None
 _mcp_client_lock = threading.Lock()
 _toolset_schema_cache: Optional[List[dict]] = None
+_editor_cache: dict = {"error": "Registry has not been read yet"}
 _request_serial_lock = threading.Lock()
 _http_lifecycle_lock = threading.Lock()
 
@@ -227,12 +238,36 @@ def _rotator(value: Any) -> unreal.Rotator:
     return unreal.Rotator(roll=roll, pitch=pitch, yaw=yaw)
 
 
+def class_name_of(obj: Any) -> str:
+    """Bypass device overrides that return a gameplay option instead of a UClass."""
+    try:
+        return unreal.Object.get_class(obj).get_name()
+    except Exception:
+        try:
+            return obj.static_class().get_name()
+        except Exception:
+            return type(obj).__name__
+
+
+def _safe_actor_summary(actor: unreal.Actor) -> dict:
+    try:
+        return actor_summary(actor)
+    except Exception as exc:
+        row = {"name": "", "path": "", "error": str(exc)}
+        for key, method in (("name", "get_name"), ("path", "get_path_name")):
+            try:
+                row[key] = getattr(actor, method)()
+            except Exception:
+                pass
+        return row
+
+
 def actor_summary(actor: unreal.Actor) -> dict:
     """Return a lightweight dict describing an actor."""
     return {
         "name": actor.get_name(),
         "label": actor.get_actor_label(),
-        "class": actor.get_class().get_name(),
+        "class": class_name_of(actor),
         "path": actor.get_path_name(),
         "location": to_json_safe(actor.get_actor_location()),
         "rotation": to_json_safe(actor.get_actor_rotation()),
@@ -330,6 +365,7 @@ class _MCPFallback:
         # The same tool under other UEFN builds' names, tried in order when
         # the editor's MCP server does not list toolset_name (pre-dispatch).
         self.candidates = candidates or []
+        self.adapters: Dict[ToolRoute, Optional[str]] = {}
         self.command = ""
         self.started_mono = time.monotonic()
 
@@ -479,7 +515,7 @@ def _parse_toolset_schemas(raw: Any) -> List[dict]:
 
 def _get_local_toolset_schemas(refresh: bool = False) -> List[dict]:
     """Read and cache native schemas. Must be called on the editor thread."""
-    global _toolset_schema_cache
+    global _toolset_schema_cache, _editor_cache
     if _toolset_schema_cache is not None and not refresh:
         return _toolset_schema_cache
     registry = _registry()
@@ -511,6 +547,7 @@ def _get_local_toolset_schemas(refresh: bool = False) -> List[dict]:
             and is_tool_allowed(toolset_name, tool.get("name", ""))
         ]
         filtered.append(visible)
+    _editor_cache = _editor_fingerprint(discovered, filtered)
     _toolset_schema_cache = filtered
     return _toolset_schema_cache
 
@@ -545,7 +582,12 @@ def _pick_local_route(candidates: List[Tuple[str, str]]) -> Tuple[str, str]:
 
 
 # Build Verse Code under every UEFN build's toolset names.
-_VERSE_BUILD_ROUTES = frozenset(route_candidates(*TOOLSET_ROUTES["verse.build"]))
+# Newest build first (44.x VerseSourceEditorSubsystem.BuildAll), so a caller naming
+# any of them gets the build tool this editor exposes.
+_VERSE_BUILD_CANDIDATES = list(dict.fromkeys(
+    (c.toolset, c.tool) for c in alias_candidates("verse.build")
+))
+_VERSE_BUILD_ROUTES = frozenset(_VERSE_BUILD_CANDIDATES)
 _LSP_SEVERITIES = {1: "error", 2: "warning", 3: "information", 4: "hint"}
 
 
@@ -708,6 +750,7 @@ def _start_local_tool_call(
     tool_name: str,
     arguments: Optional[dict] = None,
     allow_mcp_fallback: bool = True,
+    candidates: Optional[List[ToolRoute]] = None,
 ) -> Any:
     """Start a native registry call without blocking the editor thread."""
     if arguments is None:
@@ -719,11 +762,16 @@ def _start_local_tool_call(
     except (TypeError, ValueError) as exc:
         raise ValueError(f"Tool arguments are not valid JSON: {exc}") from exc
     tool_name = short_tool_name(toolset_name, tool_name)
-    candidates = route_candidates(toolset_name, tool_name) if tool_name else []
+    if candidates is None:
+        candidates = route_candidates(toolset_name, tool_name) if tool_name else []
     if len(candidates) > 1:
         toolset_name, tool_name = _pick_local_route(candidates)
     if (toolset_name, tool_name) in _VERSE_BUILD_ROUTES:
-        built = _verse_build_without_toolset(candidates or [(toolset_name, tool_name)])
+        # Every build route names the same build: on 44.x a caller's VerseToolset
+        # BuildAll runs as VerseSourceEditorSubsystem.BuildAll.
+        toolset_name, tool_name = _pick_local_route(_VERSE_BUILD_CANDIDATES)
+        candidates = list(_VERSE_BUILD_CANDIDATES)  # MCP may list another build route
+        built = _verse_build_without_toolset(_VERSE_BUILD_CANDIDATES)
         if built is not None:
             return built
     try:
@@ -848,14 +896,32 @@ def _cmd_toolsets_call(
     )
 
 
-def _make_toolset_route(toolset_name: str, tool_name: str) -> Callable:
+def _start_alias_call(alias: str, arguments: dict, allow_mcp_fallback: bool) -> Any:
+    candidates = alias_candidates(alias)
+    try:
+        schemas = _get_local_toolset_schemas()
+    except Exception:
+        schemas = []  # Let the normal local checks report the reason or fall back.
+    picked = next((c for c in candidates if _exposes(schemas, c.toolset, c.tool)), None)
+    route = picked or candidates[0]
+    adapted = adapt_arguments(picked.adapter, picked.tool, arguments) if picked else arguments
+    result = _start_local_tool_call(
+        route.toolset, route.tool, adapted, allow_mcp_fallback,
+        candidates=[(route.toolset, route.tool)],
+    )
+    if isinstance(result, _MCPFallback):
+        # MCP may expose a different candidate. Adapt the original arguments once.
+        result.arguments = arguments
+        result.adapters = {(c.toolset, c.tool): c.adapter for c in candidates}
+        result.candidates = list(result.adapters)
+    return result
+
+
+def _make_toolset_route(alias: str) -> Callable:
+    toolset_name, tool_name = TOOLSET_ROUTES[alias]
+
     def _route(allow_mcp_fallback: bool = True, **arguments: Any) -> Any:
-        return _start_local_tool_call(
-            toolset_name,
-            tool_name,
-            arguments,
-            allow_mcp_fallback=allow_mcp_fallback,
-        )
+        return _start_alias_call(alias, arguments, allow_mcp_fallback)
 
     _route.__name__ = f"_route_{tool_name}"
     _route.__doc__ = (
@@ -865,10 +931,10 @@ def _make_toolset_route(toolset_name: str, tool_name: str) -> Callable:
     return _route
 
 
-for _alias, (_toolset_name, _tool_name) in TOOLSET_ROUTES.items():
+for _alias in TOOLSET_ROUTES:
     if _alias in _commands:
         raise RuntimeError(f"Hybrid route collides with command '{_alias}'")
-    command(_alias)(_make_toolset_route(_toolset_name, _tool_name))
+    command(_alias)(_make_toolset_route(_alias))
 
 
 def _mcp_client_type() -> Any:
@@ -943,10 +1009,11 @@ def _execute_mcp_fallback(
             )
         elif fallback.operation == "call":
             toolset_name, tool_name = _pick_mcp_route(client, fallback, timeout_s)
+            adapter = fallback.adapters.get((toolset_name, tool_name))
             result = client.call_tool(
                 toolset_name,
                 tool_name,
-                fallback.arguments,
+                adapt_arguments(adapter, tool_name, fallback.arguments),
                 timeout=timeout_s,
             )
         else:
@@ -1029,8 +1096,62 @@ def _cmd_mcp_reset() -> dict:
 # Each command returns a plain dict; the bridge JSON-encodes it for the caller.
 
 
+def _editor_fingerprint(discovered: List[dict], schemas: List[dict]) -> dict:
+    """Compute status on the editor thread while unfiltered names are available."""
+    try:
+        engine = unreal.SystemLibrary.get_engine_version()
+        cl = re.search(r"-(\d+)\+", engine)
+        release = re.search(r"Release-([\d.]+)", engine)
+        changelist = int(cl.group(1)) if cl else None
+        revision = next((r for r in POLICY_SNAPSHOTS if r.endswith(f"-CL-{changelist}")), None)
+        toolsets = {item["name"] for item in discovered}
+        names = []
+        for item in discovered:
+            name = item["name"]
+            for tool in item.get("tools", []):
+                short = short_tool_name(name, tool.get("name"))
+                if short:
+                    names.append(f"{name}.{short}")
+        names.sort()
+        missing = {
+            alias for alias in TOOLSET_ROUTES
+            if not any(_exposes(schemas, c.toolset, c.tool) for c in alias_candidates(alias))
+        }
+        unpinned = None
+        if revision is None:
+            newest = POLICY_SNAPSHOTS[UEFN_TOOL_POLICY_REVISION]
+            unpinned = {
+                "toolsets_added": sorted(toolsets - UEFN_EXPOSED_TOOLSETS)[:50],
+                "toolsets_missing": sorted(newest.keys() - toolsets)[:50],
+            }
+        return {
+            "engine_version": engine,
+            "release": release.group(1) if release else None,
+            "changelist": changelist,
+            "registry_hash": hashlib.sha256("\n".join(names).encode()).hexdigest()[:16],
+            "registry_counts": [len(toolsets), len(names)],
+            "policy_snapshot": revision,
+            "aliases_unresolved": sorted(missing - RETIRED_ALIASES.keys()),
+            "aliases_retired": sorted(missing & RETIRED_ALIASES.keys()),
+            "unpinned": unpinned,
+        }
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def _prime_editor_status() -> None:
+    global _editor_cache
+    try:
+        _get_local_toolset_schemas()
+    except Exception as exc:
+        _editor_cache = {"error": str(exc)}
+
+
 @command("status")
 def _cmd_status() -> dict:
+    # Direct Python callers may ask before start(). HTTP workers only read the cache.
+    if _toolset_schema_cache is None and threading.current_thread() is threading.main_thread():
+        _prime_editor_status()
     return {
         "bridge_version": VERSION,
         "python": sys.version.split()[0],
@@ -1043,6 +1164,7 @@ def _cmd_status() -> dict:
             "strategy": ["python", "toolset_registry", "mcp"],
             "toolset_aliases": sorted(TOOLSET_ROUTES),
             "tool_policy_revision": UEFN_TOOL_POLICY_REVISION,
+            "editor": _editor_cache,
             "mcp_endpoint": _mcp_url,
         },
     }
@@ -1499,7 +1621,7 @@ def _cmd_shutdown() -> dict:
 
 
 # Modules next to server.py. A reload evicts them so it picks up new copies.
-_SIBLING_MODULES = ("routes", "uefn_tool_policy", "mcp_client", "updates", "client")
+_SIBLING_MODULES = ("routes", "uefn_tool_policy", "uefn_policy_44_10", "mcp_client", "updates", "client")
 
 
 def _reload_from_disk(release_turn: bool = False) -> None:
@@ -1665,14 +1787,14 @@ def _find_actor(identifier: str) -> unreal.Actor:
 def _cmd_actors_list(class_filter: str = "") -> dict:
     actors = _get_actor_sub().get_all_level_actors()
     if class_filter:
-        actors = [a for a in actors if a.get_class().get_name() == class_filter]
-    return {"actors": [actor_summary(a) for a in actors], "count": len(actors)}
+        actors = [a for a in actors if class_name_of(a) == class_filter]
+    return {"actors": [_safe_actor_summary(a) for a in actors], "count": len(actors)}
 
 
 @command("actors.selected")
 def _cmd_actors_selected() -> dict:
     actors = _get_actor_sub().get_selected_level_actors()
-    return {"actors": [actor_summary(a) for a in actors], "count": len(actors)}
+    return {"actors": [_safe_actor_summary(a) for a in actors], "count": len(actors)}
 
 
 @command("actors.spawn")
@@ -1731,6 +1853,8 @@ def _cmd_actors_duplicate(
         dup = sub.duplicate_actor(src)
         if dup is None:
             raise RuntimeError(f"Failed to duplicate {source}")
+        if location or rotation or label:
+            dup.modify()
         if location:
             dup.set_actor_location(unreal.Vector(*location), False, False)
         if rotation:
@@ -1777,6 +1901,8 @@ def _cmd_actors_transform(
     txn = transaction or f"Transform {target}"
     with unreal.ScopedEditorTransaction(txn):
         actor = _find_actor(target)
+        if location is not None or rotation is not None or scale is not None:
+            actor.modify()
         if location is not None:
             actor.set_actor_location(unreal.Vector(*location), False, False)
         if rotation is not None:
@@ -2178,7 +2304,7 @@ def _cmd_verse_find_device(query: str = "", class_filter: str = "VerseDevice_C")
     devices = []
     query_lower = query.lower()
     for actor in _get_actor_sub().get_all_level_actors():
-        class_name = actor.get_class().get_name()
+        class_name = class_name_of(actor)
         if class_filter and class_name != class_filter:
             continue
         if query and actor.get_name() != query and query_lower not in actor.get_actor_label().lower():
@@ -2221,7 +2347,7 @@ def _cmd_verse_get_properties(path: str, properties: List[str]) -> dict:
             values[property_name] = to_json_safe(obj.get_editor_property(property_name))
         except Exception as exc:
             values[property_name] = f"<error: {exc}>"
-    return {"path": path, "class": obj.get_class().get_name(), "properties": values}
+    return {"path": path, "class": class_name_of(obj), "properties": values}
 
 
 @command("verse.set_property")
@@ -3339,6 +3465,7 @@ def start(port: int = 0, mode: str = "auto") -> int:
             import traceback
             _log(traceback.format_exc(), "error")
 
+    _prime_editor_status()
     _http_thread = threading.Thread(target=_serve, daemon=True)
     _http_thread.start()
     _log("Dispatch: tick (game thread)")

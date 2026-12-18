@@ -25,6 +25,11 @@ ValkyriePythonToolset's tools became IsPythonReadyForMainProject and
 EnablePythonForMainProject. ProgrammaticToolset and the new
 editor_toolset.toolsets.python_scripting.PythonScriptingTools stay out for the
 same reason as above.
+
+44.10 (CL 61568780): the MCP server and local registry list the same 109
+toolsets. In 44.00 Epic removed DeviceToolset, EntityToolset, VerseToolset
+and UMGToolSet, moving their tools to editor subsystems. The generated pin
+excludes the toolsets and operations denied below, including Python execution.
 """
 
 from __future__ import annotations
@@ -32,8 +37,44 @@ from __future__ import annotations
 from typing import Dict, FrozenSet, Optional
 
 
-UEFN_TOOL_POLICY_REVISION = "UEFN-v43.00-CL-59596594"
-UEFN_TOOL_POLICY_REVISIONS = ("UEFN-v42.40-CL-59247843", "UEFN-v43.00-CL-59596594")
+try:
+    from . import uefn_policy_44_10 as pin_44_10
+except ImportError:  # Executed as loose scripts inside UEFN.
+    import uefn_policy_44_10 as pin_44_10  # type: ignore
+
+
+DENIED_TOOLSETS = frozenset({
+    "BYOKGenericProvider.BYOKAuthoringLibrary",  # Provider credentials.
+    "FortMcpBackendToolset.FortMcpBackendToolset",  # Backend operations.
+    "Forge.ForgeToolset",  # Forge operations.
+    "editor_toolset.toolsets.programmatic.ProgrammaticToolset",  # exec covers scripting.
+})
+DENIED_TOOLS = frozenset({
+    # The bridge's exec command covers Python execution.
+    ("editor_toolset.toolsets.python_scripting.PythonScriptingTools", "execute_python"),
+    # Leave editor exit to the user.
+    ("EditorToolset.EditorAppToolset", "ExitEditor"),
+    # Lore check-ins and syncs stay with people and Glider's own flows.
+    ("ValkyrieEditor.ValkyrieRevisionControl", "CheckIn"),
+    ("ValkyrieEditor.ValkyrieRevisionControl", "SyncToRevision"),
+    ("ValkyrieEditor.ValkyrieRevisionControl", "SetProjectRevisionControlProvider"),
+    ("ValkyrieEditor.ValkyrieRevisionControl", "RecoverProjectFromRevisionControl"),
+    ("ValkyrieEditor.ValkyrieRevisionControl", "OpenProjectFromRevisionControl"),
+    # Likewise project creation, opening and closing.
+    ("ValkyrieEditor.ValkyrieProjectManager", "CreateProject"),
+    ("ValkyrieEditor.ValkyrieProjectManager", "OpenProject"),
+    ("ValkyrieEditor.ValkyrieProjectManager", "CloseProject"),
+    ("ValkyrieEditor.ValkyrieProjectManager", "ReloadProject"),
+    # Team management.
+    ("ValkyrieEditor.ValkyrieTeamToolset", "CreateTeam"),
+    ("ValkyrieEditor.ValkyrieTeamToolset", "DeleteTeam"),
+    # Fab installs.
+    ("EmporiumToolset.FabLibraryToolset", "InstallFabListing"),
+})
+
+
+UEFN_TOOL_POLICY_REVISION = pin_44_10.REVISION
+UEFN_TOOL_POLICY_REVISIONS = ("UEFN-v42.40-CL-59247843", "UEFN-v43.00-CL-59596594", pin_44_10.REVISION)
 
 
 _UEFN_42_40_TOOLS: Dict[str, FrozenSet[str]] = {
@@ -1427,16 +1468,18 @@ def _merge(*snapshots: Dict[str, FrozenSet[str]]) -> Dict[str, FrozenSet[str]]:
 POLICY_SNAPSHOT_COUNTS = {
     "UEFN-v42.40-CL-59247843": (29, 386),
     "UEFN-v43.00-CL-59596594": (54, 819),
+    pin_44_10.REVISION: pin_44_10.COUNTS,
 }
 POLICY_SNAPSHOTS = {
     "UEFN-v42.40-CL-59247843": _UEFN_42_40_TOOLS,
     "UEFN-v43.00-CL-59596594": _UEFN_43_00_TOOLS,
+    pin_44_10.REVISION: pin_44_10.TOOLS,
 }
 
-# The union of every pinned build. A name present in both builds (for example
-# EditorToolset.EditorAppToolset) gets both builds' tools; the live registry
+# The union of every pinned build. A name present in several builds (for example
+# EditorToolset.EditorAppToolset) gets all their tools; the live registry
 # check in the bridge still refuses a tool the running editor does not expose.
-CREATOR_EXPOSED_TOOLS: Dict[str, FrozenSet[str]] = _merge(_UEFN_42_40_TOOLS, _UEFN_43_00_TOOLS)
+CREATOR_EXPOSED_TOOLS: Dict[str, FrozenSet[str]] = _merge(*POLICY_SNAPSHOTS.values())
 CREATOR_EXPOSED_TOOLSET_COUNT = len(CREATOR_EXPOSED_TOOLS)
 CREATOR_EXPOSED_TOOL_COUNT = sum(len(tools) for tools in CREATOR_EXPOSED_TOOLS.values())
 
@@ -1466,10 +1509,15 @@ def is_tool_allowed(toolset_name: str, tool_name: str) -> bool:
     if allowed_tools is None:
         return False
     short_name = short_tool_name(toolset_name, tool_name)
-    return short_name is not None and short_name in allowed_tools
+    return (
+        short_name is not None and short_name in allowed_tools
+        and toolset_name not in DENIED_TOOLSETS
+        and (toolset_name, short_name) not in DENIED_TOOLS
+    )
 
 
 SAVE_ALL_GUARDED_TOOLS = frozenset({
+    ("EditorToolset.AssetToolset", "SaveAsset"),
     ("editor_toolset.toolsets.asset.AssetTools", "save_assets"),
 })
 
@@ -1480,7 +1528,7 @@ def check_unscoped_save(
     arguments: Optional[dict],
     allow_save_all: bool = False,
 ) -> None:
-    """Refuse an AssetTools.save_assets call that would save every dirty asset.
+    """Refuse an unscoped save that would save every dirty asset.
 
     UEFN saves every unsaved asset in the project, other people's work
     included, when save_assets gets an empty path list. Callers must name the
@@ -1488,6 +1536,14 @@ def check_unscoped_save(
     """
     short_name = short_tool_name(toolset_name, tool_name)
     if (toolset_name, short_name) not in SAVE_ALL_GUARDED_TOOLS or allow_save_all:
+        return
+    if short_name == "SaveAsset":
+        path = (arguments or {}).get("assetPath")
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError(
+                "SaveAsset needs a non-empty assetPath. Pass allow_save_all=true "
+                "only when saving everything is intended."
+            )
         return
     paths = (arguments or {}).get("asset_paths")
     if (
