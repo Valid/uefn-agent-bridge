@@ -94,6 +94,130 @@ class HybridServerTests(unittest.TestCase):
             except queue.Empty:
                 break
 
+    def use_snapshot(self, revision):
+        from bridge.uefn_tool_policy import POLICY_SNAPSHOTS
+
+        snapshot = POLICY_SNAPSHOTS[revision]
+        schemas = [{"name": n, "tools": [{"name": n + "." + t} for t in tools]}
+                   for n, tools in snapshot.items()]
+        patcher = mock.patch.object(FakeRegistry, "schemas", schemas)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        FakeRegistry.registered = set(snapshot)
+        server._toolset_schema_cache = None
+
+    def test_device_alias_uses_build_specific_arguments(self):
+        args = {"device": {"refPath": "/x"}, "propertyNames": ["A"]}
+        self.use_snapshot("UEFN-v43.00-CL-59596594")
+        server._commands["devices.get_properties"](**args)
+        self.use_snapshot("UEFN-v44.10-CL-61568780")
+        server._commands["devices.get_properties"](**args)
+        self.assertEqual(FakeRegistry.calls, [
+            ("ValkyrieFortniteToolset.DeviceToolset", "GetDeviceProperties", args),
+            ("EditorToolset.ObjectToolset", "GetProperties",
+             {"instance": {"refPath": "/x"}, "properties": ["A"]}),
+        ])
+
+    def test_mcp_adapts_only_after_picking_route(self):
+        FakeRegistry.available = False
+        client = server._mcp_client = mock.Mock()
+        client.list_toolsets.return_value = ["EditorToolset.ObjectToolset"]
+        fallback = server._commands["devices.get_properties"](device="/x", propertyName="A")
+        self.assertEqual(fallback.arguments, {"device": "/x", "propertyName": "A"})
+        server._execute_mcp_fallback(fallback)
+        client.call_tool.assert_called_once_with(
+            "EditorToolset.ObjectToolset", "GetProperties",
+            {"instance": "/x", "properties": ["A"]}, timeout=mock.ANY,
+        )
+
+    def test_editor_fingerprint_uses_unfiltered_cached_names(self):
+        revision = "UEFN-v44.10-CL-61568780"
+        self.use_snapshot(revision)
+        FakeRegistry.schemas.append({"name": "Unknown", "tools": [{"name": "Hidden"}]})
+        engine = mock.Mock()
+        engine.get_engine_version.return_value = "6.0.0-61568780+++Fortnite+Release-44.10"
+        with mock.patch.object(server.unreal, "SystemLibrary", engine, create=True), mock.patch.object(
+            FakeRegistry, "get_all_toolset_json_schemas", wraps=FakeRegistry.get_all_toolset_json_schemas
+        ) as getter:
+            editor = server._cmd_status()["routing"]["editor"]
+            self.assertEqual(editor["policy_snapshot"], revision)
+            self.assertEqual(editor["changelist"], 61568780)
+            self.assertEqual(editor["release"], "44.10")
+            self.assertEqual(editor["aliases_unresolved"], [])
+            self.assertEqual(editor["aliases_retired"], ["widgets.describe"])
+            self.assertIsNone(editor["unpinned"])
+            self.assertEqual(editor["registry_counts"], [
+                len(FakeRegistry.schemas), sum(len(s["tools"]) for s in FakeRegistry.schemas)
+            ])
+            self.assertRegex(editor["registry_hash"], "^[0-9a-f]{16}$")
+            self.assertEqual(server._cmd_status()["routing"]["editor"], editor)
+            getter.assert_called_once()
+            engine.get_engine_version.return_value = "6.0.0-123+++Fortnite+Release-45.00"
+            FakeRegistry.schemas[-1]["tools"].clear()
+            server._get_local_toolset_schemas(refresh=True)
+            other = server._cmd_status()["routing"]["editor"]
+            self.assertIsNone(other["policy_snapshot"])
+            self.assertEqual(other["unpinned"], {"toolsets_added": ["Unknown"], "toolsets_missing": []})
+            self.assertNotEqual(other["registry_hash"], editor["registry_hash"])
+
+    def test_http_status_never_calls_unreal(self):
+        with mock.patch.object(server, "_get_local_toolset_schemas") as getter:
+            worker = threading.Thread(target=server._cmd_status)
+            worker.start()
+            worker.join()
+            getter.assert_not_called()
+
+    def test_status_handles_editor_error(self):
+        engine = mock.Mock()
+        engine.get_engine_version.side_effect = RuntimeError("no engine")
+        with mock.patch.object(server.unreal, "SystemLibrary", engine, create=True):
+            self.assertEqual(server._cmd_status()["routing"]["editor"]["error"], "no engine")
+
+    def test_actor_class_bypasses_device_override(self):
+        class Device:
+            def get_class(self):
+                return object()
+
+        base = mock.Mock()
+        base.get_class.return_value.get_name.return_value = "Device_C"
+        with mock.patch.object(server.unreal, "Object", base, create=True):
+            actor = Device()
+            self.assertEqual(server.class_name_of(actor), "Device_C")
+            base.get_class.assert_called_once_with(actor)
+            base.get_class.side_effect = RuntimeError()
+            self.assertEqual(server.class_name_of(actor), "Device")
+            actor.static_class = mock.Mock()
+            actor.static_class.return_value.get_name.return_value = "Static"
+            self.assertEqual(server.class_name_of(actor), "Static")
+
+    def test_bad_actor_does_not_break_either_list(self):
+        bad = mock.Mock()
+        bad.get_name.side_effect = RuntimeError("gone")
+        bad.get_path_name.return_value = "/bad"
+        sub = mock.Mock()
+        sub.get_all_level_actors.return_value = sub.get_selected_level_actors.return_value = [bad, mock.Mock()]
+        with mock.patch.object(server, "_get_actor_sub", return_value=sub), mock.patch.object(
+            server, "actor_summary", side_effect=[RuntimeError("gone"), {"name": "good"}] * 2
+        ):
+            for command in ("actors.list", "actors.selected"):
+                result = server._commands[command]()
+                self.assertEqual(result["count"], 2)
+                self.assertEqual(result["actors"][0]["error"], "gone")
+                self.assertEqual(result["actors"][0]["path"], "/bad")
+                self.assertEqual(result["actors"][1], {"name": "good"})
+
+    def test_modify_precedes_movement(self):
+        actor, dup, sub = mock.Mock(), mock.Mock(), mock.Mock()
+        sub.duplicate_actor.return_value = dup
+        with mock.patch.multiple(
+            server.unreal, create=True, ScopedEditorTransaction=mock.MagicMock(),
+            get_editor_subsystem=lambda cls: sub, EditorActorSubsystem=object, Vector=lambda *v: v,
+        ), mock.patch.object(server, "_find_actor", return_value=actor), mock.patch.object(server, "actor_summary"):
+            server._cmd_actors_transform("a", location=[1, 2, 3])
+            server._cmd_actors_duplicate("a", location=[1, 2, 3])
+        for obj in (actor, dup):
+            self.assertEqual(obj.method_calls, [mock.call.modify(), mock.call.set_actor_location((1, 2, 3), False, False)])
+
     def test_schema_discovery_filters_hidden_registry_toolsets(self):
         schemas = server._get_local_toolset_schemas()
         self.assertEqual(

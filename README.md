@@ -1,6 +1,6 @@
 # UEFN Agent Bridge: control Unreal Editor for Fortnite from AI agents, scripts and CI
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![UEFN v42.40 and v43.00](https://img.shields.io/badge/UEFN-v42.40%20%7C%20v43.00-informational) ![Python 3.11 in UEFN](https://img.shields.io/badge/python-3.11%20(embedded)-informational)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![UEFN v42.40, v43.00 and v44.10](https://img.shields.io/badge/UEFN-v42.40%20%7C%20v43.00%20%7C%20v44.10-informational) ![Python 3.11 in UEFN](https://img.shields.io/badge/python-3.11%20(embedded)-informational)
 
 *Formerly `uefn-python-bridge`; old links and clones redirect here.*
 
@@ -96,7 +96,7 @@ In UEFN, choose `Tools > Execute Python Script` and select `bridge/server.py`.
 The Output Log should include:
 
 ```text
-[Bridge 12:34:56] Bridge v0.8.1 listening on http://127.0.0.1:9210
+[Bridge 12:34:56] Bridge v0.9.0 listening on http://127.0.0.1:9210
 [Bridge 12:34:56] 92 commands registered
 ```
 
@@ -346,9 +346,15 @@ Version 0.3.0 maps all 42 UEFN-specific tools shipped with UEFN v42 to stable br
 | Widget Verse fields | `widgets.verse_field_types`, `widgets.verse_fields`, `widgets.add_verse_field`, `widgets.duplicate_verse_field`, `widgets.edit_verse_field`, `widgets.remove_verse_field`, `widgets.bind_verse_field` |
 | Widget view bindings (MVVM) | `widgets.view_bindings`, `widgets.view_events`, `widgets.bindable_properties`, `widgets.conversion_functions`, `widgets.create_view_binding`, `widgets.create_view_event_binding`, `widgets.remove_view_binding` |
 
+### UEFN 44.x routes
+
+Bridge 0.9.0 chooses the first tool the editor exposes for each alias. On 44.10, Verse uses `VerseSourceEditorSubsystem` (`verse.grep` calls `SearchFiles`), devices use `CreativeDeviceSubsystem`, entities use `SceneGraphEditorSubsystem` and widget trees use `WidgetBlueprintEditorSubsystem`. Device placement uses `LevelToolset.AddToSceneFromAsset`. Device and component properties use `ObjectToolset` when the dedicated tools are absent. The bridge adapts the older property and device arguments and supplies missing Verse defaults.
+
+Check `status.routing.editor` for the engine build, registry hash and counts, matching policy, unresolved or retired aliases and toolset changes on unpinned builds.
+
 ### UEFN 43.00 toolset renames
 
-UEFN 43.00 (CL 59596594) renamed most of Epic's toolsets. The aliases name the 43.00 toolsets and fall back to the 42.40 names, so they work on either build:
+UEFN 43.00 (CL 59596594) renamed most of Epic's toolsets. On these older editors, aliases still try the 43.00 names followed by their 42.40 equivalents.
 
 | 42.40 | 43.00 |
 |---|---|
@@ -365,7 +371,7 @@ Use `toolsets.describe` before the first unfamiliar call. Epic's JSON schema is 
 
 ## Generic Creator Toolsets
 
-The bridge pins local routing to Epic's creator-exposed policy for each supported build: `UEFN-v42.40-CL-59247843` (29 toolsets, 386 tools) and `UEFN-v43.00-CL-59596594` (54 toolsets, 819 tools). A tool runs locally only when a pinned snapshot lists it and the running editor's registry exposes it. Epic's `ProgrammaticToolset` (`execute_tool_script`) and 43.00's `PythonScriptingTools` are left out on purpose; the bridge's own `exec` covers scripting. This prevents registered editor-internal toolsets or hidden tools from becoming available through the fast local path.
+The bridge pins local routing to `UEFN-v42.40-CL-59247843` (29 toolsets, 386 tools), `UEFN-v43.00-CL-59596594` (54 toolsets, 819 tools) and `UEFN-v44.10-CL-61568780` (106 toolsets, 1,646 tools). Local calls require both a policy entry and a live registry match. Explicit denials override every pin. The 44.10 pin allows Python symbol lookup and help while excluding `execute_python` and `ProgrammaticToolset`. Use the bridge's `exec` for scripting.
 
 | Command | Purpose |
 |---|---|
@@ -416,7 +422,7 @@ The MCP client uses Streamable HTTP, negotiates one session lazily, serializes r
 - MCP discovery is cached for its session. Use `mcp.reset` after restarting Epic's server or changing its tool configuration.
 - MCP requests are serialized, and Toolset Registry dispatch runs on UEFN's main editor thread. Do not issue overlapping session or mutation calls.
 - If a session result reports `StillRunning`, poll `session.status` before issuing another session mutation.
-- `toolsets.call` and `mcp.call` refuse `AssetTools.save_assets` with an empty or missing `asset_paths` list, which would save every unsaved asset in the project. Name the assets you changed, or set `"allow_save_all": true` on purpose.
+- `toolsets.call` and `mcp.call` refuse `AssetTools.save_assets` with an empty or missing `asset_paths` list, which would save every unsaved asset in the project. They also require a nonblank `assetPath` for `AssetToolset.SaveAsset`. Name the assets you changed, or set `"allow_save_all": true` on purpose.
 
 Epic's UEFN session tools operate Play in Client (PIC) sessions. Do not assume Play in Editor (PIE) behavior or state.
 
@@ -481,8 +487,9 @@ On startup, the bridge disables UEFN's background CPU throttle so commands conti
 bridge/
   server.py            HTTP bridge and hybrid router, runs inside UEFN
   client.py            Local Python client
-  routes.py            Direct-command and 42-alias routing metadata
-  uefn_tool_policy.py  Exact UEFN 42.40 and 43.00 local tool allowlists
+  routes.py            Direct commands, 76 aliases and argument adapters
+  uefn_tool_policy.py  Pinned local policies and explicit denials
+  uefn_policy_44_10.py Generated 44.10 policy data
   mcp_client.py        Stdlib-only official UEFN MCP client
   startup.py           Optional UEFN init_unreal.py auto-start helper
   updates.py           Update check and verified install
