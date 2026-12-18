@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import hmac
 import io
 import ipaddress
 import json
@@ -38,6 +39,7 @@ import traceback
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # Execute Python Script does not consistently add the script directory to
@@ -57,10 +59,13 @@ import unreal
 
 try:
     from .routes import (
+        LEGACY_TOOLSET_NAMES,
         RETIRED_ALIASES,
         TOOLSET_ROUTES,
         UEFN_EXPOSED_TOOLSETS,
         ToolRoute,
+        VS,
+        _VERSE_TOOLSET,
         adapt_arguments,
         alias_candidates,
         default_deadline_s,
@@ -68,15 +73,19 @@ try:
         route_candidates,
         short_tool_name,
     )
-    from .uefn_tool_policy import POLICY_SNAPSHOTS, UEFN_TOOL_POLICY_REVISION, check_unscoped_save
+    from .uefn_tool_policy import POLICY_SNAPSHOTS, UEFN_TOOL_POLICY_REVISION, check_tool_guards
+    from .safety import _editor_modals, bridge_token, port_owner
     from . import updates
 except ImportError:
     # Execute Python Script loads this file outside the bridge package.
     from routes import (  # type: ignore
+        LEGACY_TOOLSET_NAMES,
         RETIRED_ALIASES,
         TOOLSET_ROUTES,
         UEFN_EXPOSED_TOOLSETS,
         ToolRoute,
+        VS,
+        _VERSE_TOOLSET,
         adapt_arguments,
         alias_candidates,
         default_deadline_s,
@@ -87,8 +96,9 @@ except ImportError:
     from uefn_tool_policy import (  # type: ignore
         POLICY_SNAPSHOTS,
         UEFN_TOOL_POLICY_REVISION,
-        check_unscoped_save,
+        check_tool_guards,
     )
+    from safety import _editor_modals, bridge_token, port_owner  # type: ignore
     import updates  # type: ignore
 
 # ── Configuration ──────────────────────────────────────────────────────────
@@ -102,7 +112,7 @@ MAX_REQUEST_BYTES = 16 * 1024 * 1024
 POLL_SLEEP_S = 0.015           # ~66 Hz polling
 HISTORY_CAP = 500              # max entries in command history
 LOG_CAP = 300                  # max log ring entries
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 EXEC_QUIET_BUDGET_S = 120.0    # exec: Python with no sign of work for this long is stopped
 EXEC_MAX_BUDGET_S = 86400.0
 EXEC_LONG_NATIVE_S = 1.0       # a native call this long counts as work, whatever it is
@@ -148,6 +158,7 @@ _mcp_url: str = DEFAULT_MCP_URL
 _mcp_client: Any = None
 _mcp_client_lock = threading.Lock()
 _toolset_schema_cache: Optional[List[dict]] = None
+_verse_changed_since_build = False
 _editor_cache: dict = {"error": "Registry has not been read yet"}
 _request_serial_lock = threading.Lock()
 _http_lifecycle_lock = threading.Lock()
@@ -344,6 +355,58 @@ class _RegistryOutcomeUnknown(RuntimeError):
     outcome_unknown = True
 
 
+_LOG_COMMANDS = {"verse.build", "session.push_changes", "session.start", "session.start_game"}
+_LOG_MATCH = re.compile(r"Error|LogValkyrie|LoadingNewContent|VerseBuild|Validation", re.I)
+_LOG_PRIVATE = re.compile(r"token|password|secret|Authorization|AUTH_", re.I)
+_VERSE_WRITES = {"WriteFile", "Replace", "Move", "Delete", "Copy", "CreateDirectory"}
+
+
+def _log_offset() -> Optional[Tuple[Path, int]]:
+    try:
+        directory = Path(unreal.Paths.project_log_dir())
+        # UEFN writes Lore.log and cef3.log next to its own log, often later.
+        logs = [path for path in directory.glob("*.log") if "-backup-" not in path.name]
+        editor = [path for path in logs if path.name.startswith("UnrealEditor")]
+        log = max(editor or logs, key=lambda path: path.stat().st_mtime_ns)
+        return log, log.stat().st_size
+    except Exception:
+        return None
+
+
+def _add_log_evidence(response: dict, offset: Optional[Tuple[Path, int]]) -> None:
+    if offset is None:
+        return
+    try:
+        log, start = offset
+        with log.open("rb") as stream:
+            stream.seek(start)
+            data = stream.read(2 * 1024 * 1024)
+            # A partial line might contain a sensitive marker beyond the read limit.
+            if stream.tell() < os.fstat(stream.fileno()).st_size:
+                data = data[:data.rfind(b"\n") + 1]
+        lines = []
+        for line in data.decode("utf-8", errors="replace").splitlines():
+            # Verse warnings repeat by the hundred and would crowd out the errors; verse.diagnostics has them.
+            if _LOG_MATCH.search(line) and not _LOG_PRIVATE.search(line) and "VerseBuild: Warning" not in line:
+                lines.append(line[:300])
+                if len(lines) == 25:
+                    break
+        response["log_evidence"] = {"log": str(log), "lines": lines}
+    except Exception:
+        pass  # Evidence is optional, even if the file rotates during a call.
+
+
+def _record_verse_result(command: str, toolset: str, tool: str, ok: bool) -> None:
+    global _verse_changed_since_build
+    if command == "verse.build":
+        _verse_changed_since_build = False
+    elif ok and tool in _VERSE_WRITES and (
+        toolset in (VS, _VERSE_TOOLSET, LEGACY_TOOLSET_NAMES[_VERSE_TOOLSET])
+        or command.startswith("verse.")
+    ):
+        _verse_changed_since_build = True
+
+
 class _MCPFallback:
     """Signal the HTTP worker to run an operation through upstream UEFN MCP."""
 
@@ -357,6 +420,7 @@ class _MCPFallback:
         reason: str = "",
         candidates: Optional[List[Tuple[str, str]]] = None,
     ) -> None:
+        self.argument_notes: List[str] = []
         self.operation = operation
         self.toolset_name = toolset_name
         self.tool_name = tool_name
@@ -367,6 +431,7 @@ class _MCPFallback:
         self.candidates = candidates or []
         self.adapters: Dict[ToolRoute, Optional[str]] = {}
         self.command = ""
+        self.log_offset: Optional[Tuple[Path, int]] = None
         self.started_mono = time.monotonic()
 
 
@@ -380,11 +445,13 @@ class _PendingRegistryCall:
         tool_name: str,
         arguments: dict,
     ) -> None:
+        self.argument_notes: List[str] = []
         self.async_result = async_result
         self.toolset_name = toolset_name
         self.tool_name = tool_name
         self.arguments = arguments
         self.command = ""
+        self.log_offset: Optional[Tuple[Path, int]] = None
         self.started_mono = time.monotonic()
         self.deadline_mono = 0.0
         self.expired = False
@@ -407,9 +474,20 @@ class _PendingRegistryCall:
 
     def poll(self) -> Optional[Any]:
         """Return a response/fallback when complete, otherwise None."""
+        response = self._poll_result()
+        if response is not None:
+            if self.argument_notes:
+                response["argument_notes"] = self.argument_notes
+            if not response.get("outcome_unknown"):
+                _record_verse_result(self.command, self.toolset_name, self.tool_name, response["ok"])
+                _add_log_evidence(response, self.log_offset)
+        return response
+
+    def _poll_result(self) -> Optional[dict]:
         if self.deadline_mono and time.monotonic() >= self.deadline_mono:
             self.expired = True
             return {
+                "modals": _editor_modals(),
                 "ok": False,
                 "route": "toolset_registry",
                 "outcome_unknown": True,
@@ -745,6 +823,45 @@ def _pick_mcp_route(
     return named
 
 
+def _matches_type(value: Any, kind: str) -> bool:
+    if kind == "integer":
+        return type(value) is int or (isinstance(value, float) and value.is_integer())
+    if kind == "number":
+        return type(value) in (int, float)
+    types = {"boolean": bool, "array": list, "object": dict, "string": str, "null": type(None)}
+    return kind not in types or isinstance(value, types[kind])
+
+
+def _validate_arguments(arguments: dict, schema: Optional[dict]) -> List[str]:
+    """Check only top-level arguments, encoding structured string inputs in place."""
+    if not schema:
+        return []
+    properties = schema.get("properties", {})
+    unknown = arguments.keys() - properties.keys()
+    if schema.get("additionalProperties") is False and unknown:
+        raise ValueError(
+            f"Unknown arguments: {', '.join(sorted(unknown))}. "
+            f"Allowed: {', '.join(sorted(properties)) or '(none)'}"
+        )
+    missing = set(schema.get("required", [])) - arguments.keys()
+    if missing:
+        raise ValueError(f"Missing required arguments: {', '.join(sorted(missing))}")
+    notes = []
+    for key, value in arguments.items():
+        kind = properties.get(key, {}).get("type")
+        if value is None or not kind:
+            continue
+        kinds = kind if isinstance(kind, list) else [kind]
+        if any(_matches_type(value, t) for t in kinds):
+            continue
+        if "string" in kinds and isinstance(value, (dict, list)):
+            arguments[key] = json.dumps(value, allow_nan=False)
+            notes.append(f"JSON-encoded {key} as a string")
+        else:
+            raise ValueError(f"Argument '{key}' must be {' or '.join(kinds)}")
+    return notes
+
+
 def _start_local_tool_call(
     toolset_name: str,
     tool_name: str,
@@ -785,11 +902,11 @@ def _start_local_tool_call(
             (item for item in schemas if item.get("name") == toolset_name),
             None,
         )
-        if described is None or not any(
-            short_tool_name(toolset_name, tool.get("name", "")) == tool_name
-            for tool in described.get("tools", [])
-            if isinstance(tool, dict)
-        ):
+        definition = next((
+            tool for tool in (described or {}).get("tools", [])
+            if isinstance(tool, dict) and short_tool_name(toolset_name, tool.get("name", "")) == tool_name
+        ), None)
+        if definition is None:
             raise _LocalRegistryUnavailable(
                 f"Tool '{toolset_name}.{tool_name}' is not exposed by the "
                 "current UEFN Toolset Registry"
@@ -823,6 +940,12 @@ def _start_local_tool_call(
             )
         raise
 
+    # A validation refusal must never switch transports.
+    arguments = arguments.copy()
+    notes = _validate_arguments(arguments, definition.get("inputSchema"))
+    if notes:
+        encoded_arguments = json.dumps(arguments, allow_nan=False)
+
     # execute_tool is the dispatch boundary. Nothing after this point may
     # switch transports because a mutation may already have started.
     try:
@@ -835,9 +958,9 @@ def _start_local_tool_call(
             "the operation was not retried because it may still complete: "
             f"{exc}"
         ) from exc
-    return _PendingRegistryCall(
-        async_result, toolset_name, tool_name, arguments
-    )
+    pending = _PendingRegistryCall(async_result, toolset_name, tool_name, arguments)
+    pending.argument_notes = notes
+    return pending
 
 
 @command("toolsets.list")
@@ -878,6 +1001,18 @@ def _cmd_toolsets_describe(toolset_name: str, refresh: bool = False) -> Any:
     )
 
 
+_CONTROL_KEYS = {
+    "allow_save_all", "allow_unverified_build", "allow_project_wide", "confirm_delete",
+    "allow_mcp_fallback", "job_id", "timeout_s", "if_busy",
+}
+
+
+def _native_arguments(arguments: Optional[dict]) -> Optional[dict]:
+    if not isinstance(arguments, dict):
+        return arguments
+    return {key: value for key, value in arguments.items() if key not in _CONTROL_KEYS}
+
+
 @command("toolsets.call")
 def _cmd_toolsets_call(
     toolset_name: str,
@@ -885,15 +1020,60 @@ def _cmd_toolsets_call(
     arguments: Optional[dict] = None,
     allow_mcp_fallback: bool = True,
     allow_save_all: bool = False,
+    allow_project_wide: bool = False,
+    confirm_delete: bool = False,
 ) -> Any:
     """Call a tool locally, falling back to UEFN MCP only if unavailable."""
-    check_unscoped_save(toolset_name, tool_name, arguments, allow_save_all)
+    arguments = _native_arguments(arguments)
+    check_tool_guards(
+        toolset_name, tool_name, arguments, allow_save_all=allow_save_all,
+        allow_project_wide=allow_project_wide, confirm_delete=confirm_delete,
+    )
     return _start_local_tool_call(
         toolset_name,
         tool_name,
         arguments,
         allow_mcp_fallback=allow_mcp_fallback,
     )
+
+
+def _check_push(schemas: List[dict]) -> Optional[str]:
+    if _verse_changed_since_build:
+        raise ValueError("Verse changed since the last build: run verse.build first")
+    tool = "GetLastBuildDiagnostics"
+    if not _exposes(schemas, VS, tool):
+        return
+    try:
+        response = _start_local_tool_call(VS, tool, {}, allow_mcp_fallback=False).poll()
+    except Exception as exc:
+        raise ValueError(f"Could not verify Verse build: {exc}") from exc
+    limited = "so the push gate checked only for Verse edits since the last build"
+    if response is None:
+        return f"Verse diagnostics were not ready, {limited}"
+    if not response["ok"]:
+        raise ValueError(f"Could not verify Verse build: {response['error']}")
+    diagnostics = response.get("result")
+    if isinstance(diagnostics, dict):
+        diagnostics = next((diagnostics[key] for key in ("returnValue", "diagnostics")
+                            if isinstance(diagnostics.get(key), list)), None)
+    if not isinstance(diagnostics, list):
+        return f"Verse diagnostics had an unexpected shape, {limited}"
+    errors = []
+    for diagnostic in diagnostics:
+        if not isinstance(diagnostic, dict):
+            continue
+        severity = diagnostic.get("severity")
+        if str(severity).lower() == "error" or severity == 1:
+            span = diagnostic.get("span")
+            line = (span if isinstance(span, dict) else diagnostic).get("startLine")
+            location = diagnostic.get("filePath", "")
+            if type(line) is int:
+                location = f"{location}:{line + 1}"
+            errors.append(f"{location}: {diagnostic.get('message', '')}")
+            if len(errors) == 5:
+                break
+    if errors:
+        raise ValueError("Verse build has errors:\n" + "\n".join(errors))
 
 
 def _start_alias_call(alias: str, arguments: dict, allow_mcp_fallback: bool) -> Any:
@@ -904,16 +1084,34 @@ def _start_alias_call(alias: str, arguments: dict, allow_mcp_fallback: bool) -> 
         schemas = []  # Let the normal local checks report the reason or fall back.
     picked = next((c for c in candidates if _exposes(schemas, c.toolset, c.tool)), None)
     route = picked or candidates[0]
+    check_tool_guards(
+        route.toolset, route.tool, arguments,
+        allow_save_all=arguments.get("allow_save_all", False),
+        allow_project_wide=arguments.get("allow_project_wide", False),
+        confirm_delete=arguments.get("confirm_delete", False),
+    )
+    push_note = None
+    if alias == "session.push_changes" and arguments.get("allow_unverified_build") is not True:
+        push_note = _check_push(schemas)
+    arguments = _native_arguments(arguments)
     adapted = adapt_arguments(picked.adapter, picked.tool, arguments) if picked else arguments
+    offset = _log_offset() if alias in _LOG_COMMANDS else None
     result = _start_local_tool_call(
         route.toolset, route.tool, adapted, allow_mcp_fallback,
         candidates=[(route.toolset, route.tool)],
     )
+    if push_note:
+        result.argument_notes.append(push_note)
+    result.command = alias
+    result.log_offset = offset
     if isinstance(result, _MCPFallback):
         # MCP may expose a different candidate. Adapt the original arguments once.
         result.arguments = arguments
         result.adapters = {(c.toolset, c.tool): c.adapter for c in candidates}
         result.candidates = list(result.adapters)
+    elif route.adapter == "object_set" and isinstance(arguments.get("values"), (dict, list)):
+        # This adapter already encoded the value before schema validation.
+        result.argument_notes.append("JSON-encoded values as a string")
     return result
 
 
@@ -994,11 +1192,28 @@ def _reset_mcp_client(url: str = "", close_async: bool = False) -> None:
             _close_mcp_client_quietly(previous)
 
 
+def _mcp_port_owner() -> dict:
+    try:
+        port = urllib.parse.urlsplit(_mcp_url).port or 8000
+    except ValueError:
+        return {"port": None, "pid": None, "owner": "unknown"}
+    return port_owner(port)
+
+
 def _execute_mcp_fallback(
     fallback: _MCPFallback,
     timeout_s: float = MCP_REQUEST_TIMEOUT_S,
 ) -> dict:
     """Run an upstream MCP request from the bridge HTTP worker thread."""
+    owner = _mcp_port_owner()
+    if owner["owner"] == "other":
+        return {
+            "ok": False, "route": "mcp", "refused": True,
+            "error": (
+                f"UEFN MCP port {owner['port']} belongs to another process (pid {owner['pid']}), "
+                "not this editor; the first editor started owns it"
+            ),
+        }
     try:
         client = _get_mcp_client()
         if fallback.operation == "list":
@@ -1016,13 +1231,15 @@ def _execute_mcp_fallback(
                 adapt_arguments(adapter, tool_name, fallback.arguments),
                 timeout=timeout_s,
             )
+            _record_verse_result(fallback.command, toolset_name, tool_name, True)
         else:
             raise ValueError(f"Unknown MCP fallback operation '{fallback.operation}'")
         response = {"ok": True, "route": "mcp", "result": result}
-        if fallback.reason:
-            response["fallback_reason"] = fallback.reason
-        return response
     except Exception as exc:
+        # MCPToolError carries the completed tool's result. Transport failures do not.
+        failed = getattr(exc, "result", None)
+        if isinstance(failed, dict) and failed.get("isError"):
+            _record_verse_result(fallback.command, fallback.toolset_name, fallback.tool_name, False)
         response = {
             "ok": False,
             "route": "mcp",
@@ -1030,9 +1247,12 @@ def _execute_mcp_fallback(
         }
         if getattr(exc, "outcome_unknown", False):
             response["outcome_unknown"] = True
-        if fallback.reason:
-            response["fallback_reason"] = fallback.reason
-        return response
+    if fallback.argument_notes:
+        response["argument_notes"] = fallback.argument_notes
+    _add_log_evidence(response, fallback.log_offset)
+    if fallback.reason:
+        response["fallback_reason"] = fallback.reason
+    return response
 
 
 @command("mcp.status")
@@ -1071,8 +1291,14 @@ def _cmd_mcp_call(
     arguments: Optional[dict] = None,
     _timeout_s: float = MCP_REQUEST_TIMEOUT_S,
     allow_save_all: bool = False,
+    allow_project_wide: bool = False,
+    confirm_delete: bool = False,
 ) -> Any:
-    check_unscoped_save(toolset_name, tool_name, arguments, allow_save_all)
+    arguments = _native_arguments(arguments)
+    check_tool_guards(
+        toolset_name, tool_name, arguments, allow_save_all=allow_save_all,
+        allow_project_wide=allow_project_wide, confirm_delete=confirm_delete,
+    )
     return _get_mcp_client().call_tool(
         toolset_name, tool_name, arguments, timeout=_timeout_s
     )
@@ -1154,6 +1380,9 @@ def _cmd_status() -> dict:
         _prime_editor_status()
     return {
         "bridge_version": VERSION,
+        "auth": "token" if bridge_token(_bridge_dir()) else "none",
+        "modals": _editor_modals(),
+        "mcp_port_owner": _mcp_port_owner(),
         "python": sys.version.split()[0],
         "port": _active_port,
         "uptime_s": round(time.monotonic() - _start_mono, 1) if _start_mono else 0,
@@ -1621,7 +1850,7 @@ def _cmd_shutdown() -> dict:
 
 
 # Modules next to server.py. A reload evicts them so it picks up new copies.
-_SIBLING_MODULES = ("routes", "uefn_tool_policy", "uefn_policy_44_10", "mcp_client", "updates", "client")
+_SIBLING_MODULES = ("routes", "uefn_tool_policy", "uefn_policy_44_10", "mcp_client", "updates", "safety", "client")
 
 
 def _reload_from_disk(release_turn: bool = False) -> None:
@@ -2547,12 +2776,23 @@ def _cmd_store_install(slug: str, version: str = "latest") -> dict:
 class _Handler(BaseHTTPRequestHandler):
     """Minimal REST handler.  GET / for health; POST / to run commands."""
 
-    def do_GET(self) -> None:
+    def _authorized(self) -> bool:
         if not self._origin_is_allowed():
             self._respond(403, json.dumps({
                 "ok": False,
                 "error": "Cross-origin requests must originate from loopback",
             }).encode())
+            return False
+        token = bridge_token(_bridge_dir())
+        # HTTPMessage decodes raw header bytes as Latin-1.
+        supplied = self.headers.get("X-Bridge-Token", "").encode("latin-1")
+        if token and not hmac.compare_digest(supplied, token.encode()):
+            self._respond(401, json.dumps({"ok": False, "error": "bridge token required"}).encode())
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        if not self._authorized():
             return
         body = json.dumps({
             # Clients identify the bridge by this field; it keeps the original
@@ -2577,11 +2817,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._handle_post()
 
     def _handle_post(self) -> None:
-        if not self._origin_is_allowed():
-            self._respond(403, json.dumps({
-                "ok": False,
-                "error": "Cross-origin requests must originate from loopback",
-            }).encode())
+        if not self._authorized():
             return
         content_type = self.headers.get("Content-Type", "")
         media_type = content_type.split(";", 1)[0].strip().lower()
@@ -2863,6 +3099,7 @@ class _Handler(BaseHTTPRequestHandler):
             }
         return 504, {
             "ok": False,
+            "modals": _editor_modals(),
             "route": _command_route(cmd),
             "outcome_unknown": True,
             "job_id": job_id,
@@ -2925,7 +3162,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Bridge-Token")
 
     def _origin_is_allowed(self) -> bool:
         origin = self.headers.get("Origin")
@@ -3398,7 +3635,7 @@ def start(port: int = 0, mode: str = "auto") -> int:
             Slate tick callback so Unreal APIs stay on the game thread.
     """
     global _http, _http_thread, _tick_handle, _active_port, _start_mono
-    global _dispatch_mode, _toolset_schema_cache
+    global _dispatch_mode, _toolset_schema_cache, _verse_changed_since_build
 
     if mode not in ("auto", "direct", "tick"):
         raise ValueError("mode must be 'auto', 'direct', or 'tick'")
@@ -3423,6 +3660,7 @@ def start(port: int = 0, mode: str = "auto") -> int:
             _active_port = 0
             _toolset_schema_cache = None
 
+    _verse_changed_since_build = False
     _disable_background_throttle()
 
     port = port or _pick_port()

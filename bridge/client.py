@@ -18,13 +18,16 @@ Docs: https://github.com/Valid/uefn-agent-bridge
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.request
 from typing import Any, Optional
 
 try:
+    from .safety import bridge_token
     from .routes import PYTHON_COMMANDS, TOOLSET_ROUTES, default_deadline_s
 except ImportError:
+    from safety import bridge_token
     from routes import PYTHON_COMMANDS, TOOLSET_ROUTES, default_deadline_s
 
 
@@ -95,6 +98,12 @@ class UEFNBridge:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        token = bridge_token(os.path.dirname(os.path.abspath(__file__)))
+        if token:
+            # urllib includes the header value in its invalid-header exception.
+            if "\r" in token or "\n" in token:
+                raise BridgeError("Bridge token must be a single line")
+            req.add_unredirected_header("X-Bridge-Token", token.encode().decode("latin-1"))
         try:
             with self._opener.open(req, timeout=request_timeout) as resp:
                 decoded = json.loads(resp.read().decode())
@@ -110,6 +119,8 @@ class UEFNBridge:
                 payload = decoded if isinstance(decoded, dict) else {}
             except Exception:
                 payload = {}
+            finally:
+                exc.close()  # An unclosed error response warns at garbage collection.
             raw_message = payload.get("error", f"HTTP {exc.code}: {exc.reason}")
             malformed_error = not isinstance(raw_message, str)
             message = (

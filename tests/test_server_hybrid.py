@@ -7,10 +7,12 @@ import os
 import queue
 import socket
 import sys
+import tempfile
 import threading
 import time
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 
@@ -22,6 +24,7 @@ fake_unreal.log_warning = lambda *_: None
 sys.modules["unreal"] = fake_unreal
 
 from bridge import server  # noqa: E402
+from bridge.routes import ALIAS_ROUTES, OBJ, SG, VS, RouteCandidate  # noqa: E402
 
 
 class FakeAsyncResult:
@@ -71,6 +74,359 @@ class FakeRegistry:
         if cls.execute_error is not None:
             raise cls.execute_error
         return cls.next_result
+
+
+class NativeSafetyTests(unittest.TestCase):
+    session = "ValkyrieFortniteToolset.SessionToolset"
+    assets = "EditorToolset.AssetToolset"
+
+    def setUp(self):
+        self.registry = mock.Mock()
+        self.result = FakeAsyncResult(complete=True)
+        self.registry.execute_tool.return_value = self.result
+        self.client = mock.Mock()
+        self.schemas = []
+        for patcher in (
+            mock.patch.object(server.unreal, "ToolsetRegistry", self.registry, create=True),
+            mock.patch.object(server, "_toolset_schema_cache", self.schemas),
+            mock.patch.object(server, "_mcp_client", self.client),
+            mock.patch.object(server, "_verse_changed_since_build", False, create=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def expose(self, name, *tools, schema=None):
+        self.schemas.append({"name": name, "tools": [
+            {"name": name + "." + tool, "inputSchema": schema} for tool in tools
+        ]})
+
+    def sent(self):
+        return json.loads(self.registry.execute_tool.call_args.args[2])
+
+    def test_validation_refuses_before_dispatch(self):
+        schema = {"required": ["n"], "properties": {"n": {"type": "integer"}},
+                  "additionalProperties": False}
+        self.expose(OBJ, "GetProperties", schema=schema)
+        for args, key in (({"n": 2, "extra": True}, "extra"), ({}, "n"), ({"n": False}, "n")):
+            response = server._execute_and_respond("rid", "toolsets.call", {
+                "toolset_name": OBJ, "tool_name": "GetProperties", "arguments": args,
+            })
+            self.assertFalse(response["ok"])
+            self.assertNotIn("outcome_unknown", response)
+            self.assertIn(key, response["error"])
+            if "extra" in args:
+                self.assertIn("allowed", response["error"].lower())
+        self.registry.execute_tool.assert_not_called()
+        del schema["additionalProperties"]
+        server._cmd_toolsets_call(OBJ, "GetProperties", {"n": 2.0, "extra": True})
+        self.assertEqual(self.sent(), {"n": 2.0, "extra": True})
+
+    def test_types_and_string_encoding(self):
+        schema = {"properties": {"values": {"type": "string"}, "number": {"type": "number"},
+                                 "choice": {"type": ["boolean", "array"]}}}
+        self.expose(OBJ, "SetProperties", schema=schema)
+        for args in ({"choice": 1}, {"number": True}, {"values": 3}):
+            with self.assertRaises(ValueError):
+                server._cmd_toolsets_call(OBJ, "SetProperties", args)
+        for value in ({"a": 1}, [1]):
+            pending = server._cmd_toolsets_call(OBJ, "SetProperties", {
+                "values": value, "choice": [], "number": None,
+            })
+            self.assertEqual(json.loads(self.sent()["values"]), value)
+            self.assertIn("values", str(pending.poll()["argument_notes"]))
+
+    def test_validate_adapted_alias_without_controls(self):
+        self.expose(OBJ, "GetProperties", schema={
+            "required": ["instance"], "properties": {"instance": {"type": "object"}},
+            "additionalProperties": False,
+        })
+        server.run_command("devices.get_properties", {
+            "device": {}, "job_id": "j", "timeout_s": 4, "allow_save_all": True,
+        })
+        self.assertEqual(self.sent(), {"instance": {}})
+        with self.assertRaises(ValueError):
+            server.run_command("devices.get_properties", {"device": 1})
+
+    def test_no_schema_and_explicit_mcp_skip_validation(self):
+        self.expose(OBJ, "SetProperties")
+        args = {"values": {"a": 1}}
+        server._cmd_toolsets_call(OBJ, "SetProperties", args)
+        self.assertEqual(self.sent(), args)
+        self.schemas[0]["tools"][0]["inputSchema"] = {"additionalProperties": False}
+        server._cmd_mcp_call(OBJ, "SetProperties", args)
+        self.client.call_tool.assert_called_once_with(OBJ, "SetProperties", args, timeout=mock.ANY)
+
+    def test_push_waits_for_successful_write_and_completed_build(self):
+        self.expose(VS, "WriteFile", "BuildAll")
+        self.expose(self.session, "PushChanges")
+        self.result.is_complete = False
+        pending = server.run_command("verse.write_file", {})
+        self.assertIsNone(pending.poll())
+        self.assertFalse(server._verse_changed_since_build)
+        self.result.is_complete = True
+        self.result.error = "write failed"
+        pending.poll()
+        self.assertFalse(server._verse_changed_since_build)
+        self.result.error = ""
+        server.run_command("verse.write_file", {}).poll()
+        with self.assertRaisesRegex(ValueError, "Verse changed since the last build: run verse.build first"):
+            server.run_command("session.push_changes", {})
+        build = server.run_command("verse.build", {})
+        self.assertTrue(server._verse_changed_since_build)
+        self.result.error = "compile error"
+        build.poll()
+        self.result.error = ""
+        self.assertTrue(server.run_command("session.push_changes", {}).poll()["ok"])
+
+    def test_43_writes_and_push_without_diagnostics(self):
+        verse = "VerseToolset.VerseToolset"
+        tools = ["WriteFile", "Replace", "Move", "Delete", "Copy", "CreateDirectory"]
+        self.expose(verse, *tools, "BuildAll")
+        self.expose(self.session, "PushChanges")
+        for tool in tools:
+            server._cmd_toolsets_call(verse, tool).poll()
+            self.assertTrue(server._verse_changed_since_build)
+            server.run_command("verse.build", {}).poll()
+            self.assertFalse(server._verse_changed_since_build)
+        server.run_command("session.push_changes", {})
+        self.assertEqual(self.registry.execute_tool.call_count, 13)
+
+    def test_push_diagnostics_and_override(self):
+        self.expose(VS, "GetLastBuildDiagnostics")
+        self.expose(self.session, "PushChanges", schema={"additionalProperties": False})
+        errors = [{"severity": "eRrOr" if i else 1, "filePath": "test.verse",
+                   "span": {"startLine": 6}, "message": "bad%s" % i} for i in range(6)]
+        self.result.value = json.dumps({"returnValue": [{"severity": "Warning"}] + errors})
+        with self.assertRaises(ValueError) as caught:
+            server.run_command("session.push_changes", {})
+        for fragment in ("test.verse:7", "bad0", "bad4"):
+            self.assertIn(fragment, str(caught.exception))
+        self.assertNotIn("bad5", str(caught.exception))
+        self.registry.execute_tool.assert_called_once_with(VS, "GetLastBuildDiagnostics", "{}")
+        server._verse_changed_since_build = True
+        server.run_command("session.push_changes", {"allow_unverified_build": True})
+        self.assertEqual(self.registry.execute_tool.call_count, 2)
+        self.assertEqual(self.sent(), {})
+        server._verse_changed_since_build = False
+        self.result.value = '{"returnValue": [{"severity": "Warning"}]}'
+        server.run_command("session.push_changes", {})
+        self.assertEqual(self.registry.execute_tool.call_count, 4)
+
+    def test_find_assets_and_delete_guards(self):
+        message = ("DeleteEntity restarted the editor in a third-party report (not yet "
+                   "reproduced on 44.10); save first, then pass confirm_delete=true")
+        for name, tool, alias, override in (
+            (self.assets, "FindAssets", "test.find", "allow_project_wide"),
+            (SG, "DeleteEntity", "entities.delete", "confirm_delete"),
+            ("ValkyrieToolset.EntityToolset", "DeleteEntity", "entities.delete", "confirm_delete"),
+        ):
+            self.schemas.clear()
+            self.expose(name, tool)
+            # FindAssets has no friendly command today. Exercise the alias path too.
+            route = RouteCandidate(self.assets, "FindAssets")
+            with mock.patch.dict(ALIAS_ROUTES, {"test.find": (route,)}), mock.patch.dict(
+                server._commands, {"test.find": lambda **args: server._start_alias_call("test.find", args, True)}
+            ):
+                for entry in ("toolsets.call", "mcp.call", alias):
+                    with self.subTest(name=name, entry=entry):
+                        self.registry.reset_mock()
+                        self.client.reset_mock()
+                        args = {"filter": {"folderPath": " "}} if tool == "FindAssets" else {"entity": {}}
+                        params = args if entry == alias else {
+                            "toolset_name": name, "tool_name": name + "." + tool, "arguments": args,
+                        }
+                        with self.assertRaises(ValueError) as caught:
+                            server.run_command(entry, params)
+                        if tool == "DeleteEntity":
+                            self.assertEqual(str(caught.exception), message)
+                        self.registry.execute_tool.assert_not_called()
+                        self.client.call_tool.assert_not_called()
+                        server.run_command(entry, dict(params, **{override: True}))
+                        if entry == "mcp.call":
+                            self.assertEqual(self.client.call_tool.call_args.args[2], args)
+                        else:
+                            self.assertEqual(self.sent(), args)
+
+    def test_find_assets_requires_folder(self):
+        self.expose(self.assets, "FindAssets")
+        for args in ({}, {"filter": None}, {"filter": {}}, {"filter": {"folderPath": ""}}):
+            with self.assertRaisesRegex(ValueError, "folderPath"):
+                server._cmd_toolsets_call(self.assets, "FindAssets", args)
+        server._cmd_toolsets_call(self.assets, "FindAssets", {"filter": {"folderPath": "/Game/A"}})
+        self.registry.execute_tool.assert_called_once()
+
+    def test_mcp_fallback_write_and_build_error(self):
+        from bridge.mcp_client import MCPToolError
+
+        self.client.list_toolsets.return_value = [VS]
+        write = server.run_command("verse.write_file", {})
+        self.assertFalse(server._verse_changed_since_build)
+        self.assertTrue(server._execute_mcp_fallback(write)["ok"])
+        self.assertTrue(server._verse_changed_since_build)
+        self.client.call_tool.side_effect = MCPToolError("BuildAll", {"isError": True})
+        build = server.run_command("verse.build", {})
+        self.assertFalse(server._execute_mcp_fallback(build)["ok"])
+        self.assertFalse(server._verse_changed_since_build)
+
+    def test_mcp_fallback_guards_and_strips_override(self):
+        self.client.list_toolsets.return_value = ["ValkyrieToolset.EntityToolset"]
+        with self.assertRaises(ValueError):
+            server.run_command("entities.delete", {})
+        fallback = server.run_command("entities.delete", {"confirm_delete": True, "entity": {}})
+        self.assertTrue(server._execute_mcp_fallback(fallback)["ok"])
+        self.client.call_tool.assert_called_once_with(
+            "ValkyrieToolset.EntityToolset", "DeleteEntity", {"entity": {}}, timeout=mock.ANY,
+        )
+
+    def test_log_evidence_at_completion(self):
+        self.expose(VS, "BuildAll")
+        self.expose(self.session, "PushChanges", "StartSession", "StartGame")
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+            server.unreal, "Paths", create=True
+        ) as paths:
+            paths.project_log_dir.return_value = folder
+            log = Path(folder) / "editor.log"
+            old = Path(folder) / "old.log"
+            old.touch()
+            os.utime(old, (1, 1))
+            for alias in ("verse.build", "session.push_changes", "session.start", "session.start_game"):
+                log.write_text("Error old\n", encoding="utf-8")
+                pending = server.run_command(alias, {})
+                with log.open("a", encoding="utf-8") as stream:
+                    stream.write("ignored\nLogValkyrie foo\nLoadingNewContent\nVerseBuild\nValidation\n")
+                    for key in ("TOKEN", "PassWord", "secret", "Authorization", "auth_key"):
+                        stream.write("Error " + "x" * 300 + key + "\n")
+                    stream.write(("Error" + "y" * 400 + "\n") * 30)
+                evidence = pending.poll()["log_evidence"]
+                self.assertEqual(evidence["log"], str(log))
+                self.assertEqual(evidence["lines"][:4], [
+                    "LogValkyrie foo", "LoadingNewContent", "VerseBuild", "Validation",
+                ])
+                self.assertEqual(len(evidence["lines"]), 25)
+                self.assertEqual(evidence["lines"][4], "Error" + "y" * 295)
+
+    def test_log_evidence_skips_verse_warnings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "UnrealEditorFortnite.log"
+            log.write_text(
+                "VerseBuild: Warning: a.verse(1,1): Script warning 2009\n" * 40
+                + "VerseBuild: Error: a.verse(2,1): Script error 3506\n",
+                encoding="utf-8",
+            )
+            response = {}
+            server._add_log_evidence(response, (log, 0))
+            self.assertEqual(response["log_evidence"]["lines"], [
+                "VerseBuild: Error: a.verse(2,1): Script error 3506",
+            ])
+
+    def test_log_evidence_prefers_the_editor_log(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+            server.unreal, "Paths", create=True
+        ) as paths:
+            paths.project_log_dir.return_value = folder
+            editor = Path(folder) / "UnrealEditorFortnite.log"
+            editor.touch()
+            os.utime(editor, (1, 1))
+            for name in ("Lore.log", "cef3.log", "UnrealEditorFortnite-backup-2026.12.18-08.31.21.log"):
+                (Path(folder) / name).touch()
+            self.assertEqual(server._log_offset(), (editor, 0))
+
+    def test_log_read_limit_and_mcp_fallback(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+            server.unreal, "Paths", create=True
+        ) as paths:
+            paths.project_log_dir.return_value = folder
+            log = Path(folder) / "editor.log"
+            log.touch()
+            fallback = server.run_command("session.start", {})
+            log.write_bytes(b"Error first\nError " + b"x" * (2 * 1024 * 1024) + b"TOKEN\nError after\n")
+            response = server._execute_mcp_fallback(fallback)
+            self.assertEqual(response["log_evidence"]["lines"], ["Error first"])
+
+    def test_pending_diagnostics_allow_push_with_note(self):
+        self.expose(VS, "GetLastBuildDiagnostics")
+        self.expose(self.session, "PushChanges")
+        self.registry.execute_tool.side_effect = [FakeAsyncResult(), self.result]
+        response = server.run_command("session.push_changes", {}).poll()
+        self.assertTrue(response["ok"])
+        self.assertEqual(response["argument_notes"], [
+            "Verse diagnostics were not ready, so the push gate checked only for Verse edits since the last build"
+        ])
+
+    def test_pending_diagnostics_note_survives_mcp_fallback(self):
+        self.expose(VS, "GetLastBuildDiagnostics")
+        self.result.is_complete = False
+        self.client.list_toolsets.return_value = [self.session]
+        fallback = server.run_command("session.push_changes", {})
+        response = server._execute_mcp_fallback(fallback)
+        self.assertTrue(response["ok"])
+        self.assertIn("Verse diagnostics were not ready", response["argument_notes"][0])
+
+    def test_push_diagnostic_shapes(self):
+        self.expose(VS, "GetLastBuildDiagnostics")
+        self.expose(self.session, "PushChanges")
+        items = [None, 5, {"severity": 1, "filePath": "a", "message": "bad"},
+                 {"severity": "Error", "filePath": "b", "startLine": "2", "message": "oops"}]
+        for value in (items, {"diagnostics": items}, {"returnValue": items}):
+            self.result.value = json.dumps(value)
+            with self.assertRaisesRegex(ValueError, r"a: bad\nb: oops"):
+                server.run_command("session.push_changes", {})
+        for value in (None, {}, {"returnValue": False}, "oops"):
+            self.result.value = json.dumps(value)
+            response = server.run_command("session.push_changes", {}).poll()
+            self.assertTrue(response["ok"])
+            self.assertIn("Verse diagnostics had an unexpected shape", response["argument_notes"][0])
+        self.result.error = "unavailable"
+        with self.assertRaisesRegex(ValueError, "Could not verify Verse build: unavailable"):
+            server.run_command("session.push_changes", {})
+
+    def test_legacy_toolsets_call_marks_verse_changed(self):
+        legacy = "ValkyrieToolset.VerseToolset"
+        self.expose(legacy, "WriteFile")
+        server._cmd_toolsets_call(legacy, "WriteFile").poll()
+        with self.assertRaisesRegex(ValueError, "Verse changed"):
+            server.run_command("session.push_changes", {})
+
+    def test_mcp_owner_checked_before_fallback_discovery(self):
+        with mock.patch.object(server, "_mcp_url", "http://127.0.0.1:8123/mcp"), mock.patch.object(
+            server, "_mcp_port_owner", return_value={"port": 8123, "pid": 77, "owner": "other"}
+        ):
+            fallback = server._MCPFallback("call", candidates=[(VS, "WriteFile")])
+            response = server._execute_mcp_fallback(fallback)
+            self.assertFalse(response["ok"])
+            self.assertIn("port 8123 belongs to another process (pid 77)", response["error"])
+            self.assertNotIn("outcome_unknown", response)
+            self.assertFalse(self.client.mock_calls)
+        with mock.patch.object(server, "_mcp_port_owner", return_value={"owner": "unknown"}):
+            self.assertTrue(server._execute_mcp_fallback(server._MCPFallback("list"))["ok"])
+
+    def test_status_reports_windows_and_configured_port(self):
+        windows = [{"title": "Save", "class": "Dialog"}]
+        with mock.patch.object(server, "_editor_modals", return_value=windows), mock.patch.object(
+            server, "_mcp_url", "http://127.0.0.1:8123/mcp"
+        ):
+            status = server._cmd_status()
+        self.assertEqual(status["modals"], windows)
+        self.assertEqual(status["mcp_port_owner"]["port"], 8123)
+
+    def test_alias_notes_for_structured_set_properties(self):
+        self.expose(OBJ, "SetProperties", schema={"properties": {"values": {"type": "string"}}})
+        pending = server.run_command("devices.set_property", {"values": {"A": True}})
+        self.assertEqual(json.loads(self.sent()["values"]), {"A": True})
+        self.assertIn("values", str(pending.poll()["argument_notes"]))
+
+    def test_missing_log_does_not_fail_call(self):
+        self.expose(self.session, "StartSession")
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+            server.unreal, "Paths", create=True
+        ) as paths:
+            paths.project_log_dir.return_value = folder
+            self.assertNotIn("log_evidence", server.run_command("session.start", {}).poll())
+            log = Path(folder) / "gone.log"
+            log.touch()
+            pending = server.run_command("session.start", {})
+            log.unlink()
+            self.assertNotIn("log_evidence", pending.poll())
 
 
 class HybridServerTests(unittest.TestCase):
@@ -420,7 +776,9 @@ class HybridServerTests(unittest.TestCase):
             {},
         )
         pending.deadline_mono = time.monotonic() - 1
-        outcome = pending.poll()
+        with mock.patch.object(server, "_editor_modals", return_value=[{"title": "Save"}]):
+            outcome = pending.poll()
+        self.assertEqual(outcome["modals"], [{"title": "Save"}])
         self.assertFalse(outcome["ok"])
         self.assertTrue(outcome["outcome_unknown"])
         self.assertIn("not retried", outcome["error"])

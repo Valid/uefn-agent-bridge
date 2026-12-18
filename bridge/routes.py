@@ -86,6 +86,9 @@ _DEVICE_TOOLSET = "ValkyrieFortniteToolset.DeviceToolset"
 _ENTITY_TOOLSET = "ValkyrieToolset.EntityToolset"
 _UMG_TOOLSET = "UMGToolSet.UMGToolSet"
 _VERSE_FIELDS_TOOLSET = "VerseFieldsToolset.VerseFieldsToolset"
+_INPUT_TOOLSET = "InputToolset.InputToolset"
+_EDITOR_APP = "EditorToolset.EditorAppToolset"
+_LOGS_TOOLSET = "ConsoleToolset.LogsToolset"
 _MVVM_TOOLSET = "MVVMToolset.MVVMToolset"
 
 
@@ -98,7 +101,7 @@ LEGACY_TOOLSET_NAMES: Dict[str, str] = {
     _VERSE_TOOLSET: "ValkyrieToolset.VerseToolset",
     _SESSION_TOOLSET: "ValkyrieToolset.SessionToolset",
     _DEVICE_TOOLSET: "ValkyrieToolset.DeviceToolset",
-    "ConsoleToolset.LogsToolset": "EditorToolset.LogsToolset",
+    _LOGS_TOOLSET: "EditorToolset.LogsToolset",
 }
 
 # 43.00 tool -> the 42.x tool it replaced, where the name changed.
@@ -243,11 +246,15 @@ ALIAS_ROUTES: Dict[str, Tuple[RouteCandidate, ...]] = {
         RouteCandidate(VS, "FileTree", "verse_defaults"),
         RouteCandidate(_VERSE_TOOLSET, "FileTree"),
     ),
+    "verse.diagnostics": (RouteCandidate(VS, "GetLastBuildDiagnostics"),),
+    "verse.project_info": (RouteCandidate(VS, "GetProjectInfo"),),
+    "verse.search": (RouteCandidate(VS, "SearchFiles", "verse_defaults"),),
     "verse.build": (
         RouteCandidate(VS, "BuildAll", "verse_defaults"),
         RouteCandidate(_VERSE_TOOLSET, "BuildAll"),
     ),
 
+    "session.list_clients": (RouteCandidate(_SESSION_TOOLSET, "ListClients"),),
     "session.stop": (RouteCandidate(_SESSION_TOOLSET, "StopSession"),),
     "session.stop_game": (RouteCandidate(_SESSION_TOOLSET, "StopGame"),),
     "session.start": (RouteCandidate(_SESSION_TOOLSET, "StartSession"),),
@@ -257,6 +264,28 @@ ALIAS_ROUTES: Dict[str, Tuple[RouteCandidate, ...]] = {
     "session.game_state": (RouteCandidate(_SESSION_TOOLSET, "GetGameState"),),
     "session.client_log": (RouteCandidate(_SESSION_TOOLSET, "GetClientLogEntries"),),
     "session.verse_output": (RouteCandidate(_SESSION_TOOLSET, "GetVerseOutput"),),
+
+    "input.apply": (RouteCandidate(_INPUT_TOOLSET, "ApplyInput"),),
+    "input.is_applied": (RouteCandidate(_INPUT_TOOLSET, "IsInputApplied"),),
+    "editor.capture": (RouteCandidate(_EDITOR_APP, "CaptureEditorImage"),),
+    "editor.show_object": (RouteCandidate(_EDITOR_APP, "ShowObject"),),
+    "assets.capture": (RouteCandidate(_EDITOR_APP, "CaptureAssetImage"),),
+    "logs.entries": (
+        RouteCandidate("Engine.LogSubsystem", "GetLogEntries"),
+        RouteCandidate(_LOGS_TOOLSET, "GetLogEntries"),
+    ),
+    "logs.categories": (
+        RouteCandidate("Engine.LogSubsystem", "GetLogCategories"),
+        RouteCandidate(_LOGS_TOOLSET, "GetLogCategories"),
+    ),
+    "logs.get_verbosity": (
+        RouteCandidate("Engine.LogSubsystem", "GetVerbosity"),
+        RouteCandidate(_LOGS_TOOLSET, "GetVerbosity"),
+    ),
+    "logs.set_verbosity": (
+        RouteCandidate("Engine.LogSubsystem", "SetVerbosity"),
+        RouteCandidate(_LOGS_TOOLSET, "SetVerbosity"),
+    ),
 
     "devices.set_property": (
         RouteCandidate(_DEVICE_TOOLSET, "SetDeviceProperty"),
@@ -343,6 +372,8 @@ ALIAS_ROUTES: Dict[str, Tuple[RouteCandidate, ...]] = {
         RouteCandidate(_ENTITY_TOOLSET, "GetComponentProperty"),
         RouteCandidate(OBJ, "GetProperties", "object_get"),
     ),
+    "entities.describe_world": (RouteCandidate(SG, "DescribeWorld"),),
+    "entities.list_prefabs": (RouteCandidate(SG, "ListPrefabs"),),
     "entities.find": (
         RouteCandidate(SG, "ListEntities"),
         RouteCandidate(_ENTITY_TOOLSET, "FindEntities"),
@@ -450,6 +481,18 @@ READ_ONLY_TOOL_ROUTES = frozenset({
     "verse.list_files",
     "verse.grep",
     "verse.file_tree",
+    "verse.diagnostics",
+    "verse.project_info",
+    "verse.search",
+    "session.list_clients",
+    "input.is_applied",
+    "editor.capture",
+    "assets.capture",
+    "logs.entries",
+    "logs.categories",
+    "logs.get_verbosity",
+    "entities.describe_world",
+    "entities.list_prefabs",
     "session.status",
     "session.game_state",
     "session.client_log",
@@ -493,6 +536,7 @@ SLOW_TOOL_DEADLINES_S: Dict[ToolRoute, float] = {
     (_SESSION_TOOLSET, "StartGame"): 180.0,
     (_SESSION_TOOLSET, "StopGame"): 120.0,
     (_SESSION_TOOLSET, "PushChanges"): 600.0,
+    (_INPUT_TOOLSET, "ApplyInput"): 120.0,
     (VS, "BuildAll"): 600.0,
     (WB, "CompileWidgetBlueprint"): 120.0,
     (_VERSE_TOOLSET, "BuildAll"): 600.0,

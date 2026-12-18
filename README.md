@@ -96,7 +96,7 @@ In UEFN, choose `Tools > Execute Python Script` and select `bridge/server.py`.
 The Output Log should include:
 
 ```text
-[Bridge 12:34:56] Bridge v0.9.0 listening on http://127.0.0.1:9210
+[Bridge 12:34:56] Bridge v0.10.0 listening on http://127.0.0.1:9210
 [Bridge 12:34:56] 92 commands registered
 ```
 
@@ -172,6 +172,12 @@ The complete response envelope includes the route that actually handled the requ
 ```
 
 An MCP fallback also includes `fallback_reason`. Failures whose side effect cannot be determined include `outcome_unknown`.
+
+### Optional bridge token
+
+Set `UEFN_BRIDGE_TOKEN` or set `auth_token_file` in the bridge folder's `settings.json`. Relative paths start in that folder. The environment variable takes precedence. An empty token disables authentication.
+
+The Python client reads the same settings. Other clients must send `X-Bridge-Token` on every GET and POST when enabled. Check `status.auth` for `token` or `none`.
 
 ### Busy, Stalled, and Deadlines
 
@@ -346,9 +352,19 @@ Version 0.3.0 maps all 42 UEFN-specific tools shipped with UEFN v42 to stable br
 | Widget Verse fields | `widgets.verse_field_types`, `widgets.verse_fields`, `widgets.add_verse_field`, `widgets.duplicate_verse_field`, `widgets.edit_verse_field`, `widgets.remove_verse_field`, `widgets.bind_verse_field` |
 | Widget view bindings (MVVM) | `widgets.view_bindings`, `widgets.view_events`, `widgets.bindable_properties`, `widgets.conversion_functions`, `widgets.create_view_binding`, `widgets.create_view_event_binding`, `widgets.remove_view_binding` |
 
+### New commands in 0.10.0
+
+| Domain | Commands |
+|---|---|
+| Verse | `verse.diagnostics`, `verse.project_info`, `verse.search` |
+| Session and input | `session.list_clients`, `input.apply`, `input.is_applied` |
+| Editor and assets | `editor.capture`, `editor.show_object`, `assets.capture` |
+| Logs | `logs.entries`, `logs.categories`, `logs.get_verbosity`, `logs.set_verbosity` |
+| Scene Graph | `entities.describe_world`, `entities.list_prefabs` |
+
 ### UEFN 44.x routes
 
-Bridge 0.9.0 chooses the first tool the editor exposes for each alias. On 44.10, Verse uses `VerseSourceEditorSubsystem` (`verse.grep` calls `SearchFiles`), devices use `CreativeDeviceSubsystem`, entities use `SceneGraphEditorSubsystem` and widget trees use `WidgetBlueprintEditorSubsystem`. Device placement uses `LevelToolset.AddToSceneFromAsset`. Device and component properties use `ObjectToolset` when the dedicated tools are absent. The bridge adapts the older property and device arguments and supplies missing Verse defaults.
+Bridge 0.10.0 chooses the first tool the editor exposes for each alias. On 44.10, Verse uses `VerseSourceEditorSubsystem` (`verse.grep` calls `SearchFiles`), devices use `CreativeDeviceSubsystem`, entities use `SceneGraphEditorSubsystem` and widget trees use `WidgetBlueprintEditorSubsystem`. Device placement uses `LevelToolset.AddToSceneFromAsset`. Device and component properties use `ObjectToolset` when the dedicated tools are absent. The bridge adapts the older property and device arguments and supplies missing Verse defaults.
 
 Check `status.routing.editor` for the engine build, registry hash and counts, matching policy, unresolved or retired aliases and toolset changes on unpinned builds.
 
@@ -425,6 +441,34 @@ The MCP client uses Streamable HTTP, negotiates one session lazily, serializes r
 - `toolsets.call` and `mcp.call` refuse `AssetTools.save_assets` with an empty or missing `asset_paths` list, which would save every unsaved asset in the project. They also require a nonblank `assetPath` for `AssetToolset.SaveAsset`. Name the assets you changed, or set `"allow_save_all": true` on purpose.
 
 Epic's UEFN session tools operate Play in Client (PIC) sessions. Do not assume Play in Editor (PIE) behavior or state.
+
+### Argument checks
+
+The local registry checks top-level arguments against the available schema. It rejects missing required keys, disallowed keys and wrong types. When a string is expected, the bridge JSON-encodes objects and arrays and reports the conversion in `argument_notes`.
+
+### Pushing Verse changes
+
+Run `verse.build` after edits. `session.push_changes` refuses unbuilt edits, reported build errors and failed diagnostic calls. Pending or unrecognized diagnostics add a warning to `argument_notes`. Use `allow_unverified_build=true` to skip the gate deliberately.
+
+### FindAssets
+
+Set `filter.folderPath` on `AssetToolset.FindAssets`. A full scan can stall the editor for minutes. Use `allow_project_wide=true` only for a deliberate full scan.
+
+### DeleteEntity
+
+Save first, then pass `confirm_delete=true` for `entities.delete` or `DeleteEntity`. One user reported an editor restart.
+
+### Modal windows
+
+On Windows, `status.modals` and editor timeout responses list up to ten other visible editor windows by title and class: dialogs, and also floating panels such as Message Log or Session Inspector. The bridge leaves them open.
+
+### Log evidence
+
+Build, push, session start and game start responses can include `log_evidence`. It contains the log path and up to 25 relevant new lines.
+
+### MCP port owner
+
+On Windows, `status.mcp_port_owner` shows the port, PID and owner. The bridge caches the lookup for 30 seconds. It refuses MCP fallback if another process owns the listener. An unknown owner allows fallback.
 
 ## Coordinates and Scene Graph
 

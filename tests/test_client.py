@@ -25,6 +25,14 @@ class FakeBridge(UEFNBridge):
 
 
 class ClientTests(unittest.TestCase):
+    def test_invalid_token_is_not_echoed_in_transport_error(self):
+        bridge = UEFNBridge()
+        with mock.patch("bridge.client.bridge_token", return_value="test-only\ninvalid"):
+            with self.assertRaises(BridgeError) as caught:
+                bridge.status()
+        self.assertNotIn("test-only", str(caught.exception))
+        self.assertFalse(caught.exception.outcome_unknown)
+
     def test_non_object_success_envelope_is_outcome_unknown(self):
         bridge = FakeBridge([])
         with self.assertRaises(BridgeError) as caught:
