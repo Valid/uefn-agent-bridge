@@ -141,6 +141,8 @@ def load_settings(bridge_dir: str) -> dict:
                 for key in settings:
                     if isinstance(loaded.get(key), bool):
                         settings[key] = loaded[key]
+                if isinstance(loaded.get("auth_token_file"), str):
+                    settings["auth_token_file"] = loaded["auth_token_file"]
         except (OSError, ValueError):
             pass
     for key, env in (("check_for_updates", "UEFN_BRIDGE_UPDATE_CHECK"), ("auto_update", "UEFN_BRIDGE_AUTO_UPDATE")):

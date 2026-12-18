@@ -228,8 +228,9 @@ class JobTests(unittest.TestCase):
             return {"spawned": 3}
 
         server._commands["test.slow"] = slow
-        with _Editor():
+        with _Editor(), mock.patch.object(server, "_editor_modals", return_value=[{"title": "Save"}]):
             status, body = self.post({"command": "test.slow", "timeout_s": 1, "job_id": "spawn-1"})
+            self.assertEqual(body["modals"], [{"title": "Save"}])
             self.assertEqual(status, 504)
             self.assertTrue(body["outcome_unknown"])
             self.assertEqual(body["job_id"], "spawn-1")

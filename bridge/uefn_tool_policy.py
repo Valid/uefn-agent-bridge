@@ -1556,3 +1556,32 @@ def check_unscoped_save(
             "changed: an empty list saves every unsaved asset in the project. "
             "Pass allow_save_all=true only when saving everything is intended."
         )
+
+
+def check_tool_guards(
+    toolset_name: str,
+    tool_name: str,
+    arguments: Optional[dict],
+    *,
+    allow_save_all: bool = False,
+    allow_project_wide: bool = False,
+    confirm_delete: bool = False,
+) -> None:
+    """Apply the same pre-dispatch guards to native aliases, registry and MCP calls."""
+    check_unscoped_save(toolset_name, tool_name, arguments, allow_save_all)
+    short_name = short_tool_name(toolset_name, tool_name)
+    if toolset_name == "EditorToolset.AssetToolset" and short_name == "FindAssets":
+        criteria = (arguments or {}).get("filter")
+        folder = criteria.get("folderPath") if isinstance(criteria, dict) else None
+        if allow_project_wide is not True and (not isinstance(folder, str) or not folder.strip()):
+            raise ValueError(
+                "FindAssets needs a non-empty filter.folderPath. A project-wide search can "
+                "hang the editor for minutes. Pass allow_project_wide=true to continue."
+            )
+    if short_name == "DeleteEntity" and toolset_name in (
+        "EntityEditor.SceneGraphEditorSubsystem", "ValkyrieToolset.EntityToolset",
+    ) and confirm_delete is not True:
+        raise ValueError(
+            "DeleteEntity restarted the editor in a third-party report (not yet "
+            "reproduced on 44.10); save first, then pass confirm_delete=true"
+        )

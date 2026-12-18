@@ -360,6 +360,38 @@ client cannot determine its result, the failure includes:
 
 Never retry an `outcome_unknown` mutation automatically.
 
+### Optional token
+
+Read `UEFN_BRIDGE_TOKEN` first, then `auth_token_file` from the bridge folder's `settings.json`. Resolve relative paths from that folder. The Python client handles this automatically. With a token, send `X-Bridge-Token` on every GET and POST. Never print it. Check `status.auth` for `token` or `none`.
+
+### Argument checks
+
+Use `toolsets.describe` to check top-level keys and types. Local calls reject missing required keys, forbidden keys and type errors. Read `argument_notes` for objects or arrays encoded as JSON strings.
+
+### Push gate
+
+Run `verse.build` after Verse edits. Fix build errors before `session.push_changes`. Check `argument_notes` if diagnostics were pending or unreadable. Only use `allow_unverified_build=true` for an intentional bypass.
+
+### FindAssets
+
+Scope `AssetToolset.FindAssets` with `filter.folderPath`. Pass `allow_project_wide=true` only when you intend to scan the whole project.
+
+### DeleteEntity
+
+Save before `entities.delete` or `DeleteEntity`. Pass `confirm_delete=true` to proceed.
+
+### Modal windows
+
+On Windows, inspect `status.modals` and the `modals` list on editor timeouts. It also lists floating panels (Message Log, Session Inspector), so look for a dialog title among them. Leave dialogs for the user to resolve.
+
+### Log evidence
+
+Read `log_evidence.lines` after builds, pushes and session or game starts. Use `log_evidence.log` to locate the source log when available.
+
+### MCP port owner
+
+On Windows, inspect `status.mcp_port_owner`. If `owner` is `other`, fallback is blocked. Check which editor owns the port. An `unknown` owner allows fallback.
+
 ### Direct Python commands
 
 These commands always stay on embedded Python:
@@ -414,7 +446,7 @@ serialized.
 
 ### UEFN-specific friendly aliases
 
-The following 71 aliases call Epic's in-process Toolset Registry first and use
+The following aliases call Epic's in-process Toolset Registry first and use
 the official MCP server only on a safe capability miss:
 
 | Domain | Commands |
@@ -441,6 +473,16 @@ expects a plain string.
   "timeout_s": 120
 }
 ```
+
+### New commands in 0.10.0
+
+| Domain | Commands |
+|---|---|
+| Verse | `verse.diagnostics`, `verse.project_info`, `verse.search` |
+| Session and input | `session.list_clients`, `input.apply`, `input.is_applied` |
+| Editor and assets | `editor.capture`, `editor.show_object`, `assets.capture` |
+| Logs | `logs.entries`, `logs.categories`, `logs.get_verbosity`, `logs.set_verbosity` |
+| Scene Graph | `entities.describe_world`, `entities.list_prefabs` |
 
 ### Widget Blueprints and Verse UI
 

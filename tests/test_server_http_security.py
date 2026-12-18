@@ -12,6 +12,7 @@ import types
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 from http.server import HTTPServer, ThreadingHTTPServer
 
 
@@ -23,6 +24,7 @@ fake_unreal.log_warning = getattr(fake_unreal, "log_warning", lambda *_: None)
 sys.modules["unreal"] = fake_unreal
 
 from bridge import server  # noqa: E402
+from bridge.client import UEFNBridge  # noqa: E402
 
 
 class HTTPBoundaryTests(unittest.TestCase):
@@ -48,6 +50,31 @@ class HTTPBoundaryTests(unittest.TestCase):
             return response.status, response.headers, response.read()
         except urllib.error.HTTPError as exc:
             return exc.code, exc.headers, exc.read()
+
+    def test_optional_token_for_get_post_and_client(self):
+        def request(data, token="", origin=""):
+            headers = {"Content-Type": "application/json"}
+            if token:
+                headers["X-Bridge-Token"] = token
+            if origin:
+                headers["Origin"] = origin
+            return self._open(urllib.request.Request(self.url, data=data, headers=headers))
+
+        client = UEFNBridge(port=self.http.server_port)
+        for data in (None, b'{"command":"status"}'):
+            with mock.patch.dict(os.environ, UEFN_BRIDGE_TOKEN="test-only-value"):
+                for supplied in ("", "incorrect"):
+                    status, _, body = request(data, supplied)
+                    self.assertEqual(status, 401)
+                    self.assertEqual(json.loads(body), {"ok": False, "error": "bridge token required"})
+                self.assertEqual(request(data, origin="https://attacker.example")[0], 403)
+                status, _, body = request(data, "test-only-value")
+                self.assertEqual(status, 200)
+                self.assertNotIn(b"test-only-value", body)
+                self.assertEqual(client.status()["auth"], "token")
+            with mock.patch.dict(os.environ, UEFN_BRIDGE_TOKEN=""):
+                self.assertEqual(request(data)[0], 200)
+                self.assertEqual(client.status()["auth"], "none")
 
     def test_hostile_web_origin_is_rejected_before_body_dispatch(self):
         request = urllib.request.Request(

@@ -109,6 +109,13 @@ class RouteTests(unittest.TestCase):
         )
 
 
+_ONLY_44 = {
+    "verse.diagnostics", "verse.project_info", "verse.search", "session.list_clients",
+    "input.apply", "input.is_applied", "editor.show_object",
+    "entities.describe_world", "entities.list_prefabs",
+}
+
+
 class Uefn43RenameTests(unittest.TestCase):
     """UEFN 43.00 (CL 59596594) renamed the creator toolsets."""
 
@@ -153,8 +160,8 @@ class Uefn43RenameTests(unittest.TestCase):
                 self.assertEqual(candidates[0], route)
                 in_43 = any(tool in current.get(toolset, ()) for toolset, tool in candidates)
                 in_42 = any(tool in legacy.get(toolset, ()) for toolset, tool in candidates)
-                # Every alias works on at least one pinned build.
-                self.assertTrue(in_43 or in_42)
+                # Only the new 44.x capabilities are absent from both older builds.
+                self.assertEqual(in_43 or in_42, alias not in _ONLY_44)
 
     def test_candidates_go_both_ways(self):
         self.assertEqual(
@@ -247,8 +254,34 @@ _DUMP = Path(os.environ.get(
 
 
 class CapabilityTests(unittest.TestCase):
+    def test_new_commands(self):
+        snapshot = POLICY_SNAPSHOTS["UEFN-v44.10-CL-61568780"]
+        commands = {
+            "verse.diagnostics": "GetLastBuildDiagnostics", "verse.project_info": "GetProjectInfo",
+            "verse.search": "SearchFiles", "session.list_clients": "ListClients",
+            "input.apply": "ApplyInput", "input.is_applied": "IsInputApplied",
+            "editor.capture": "CaptureEditorImage", "editor.show_object": "ShowObject",
+            "assets.capture": "CaptureAssetImage", "logs.entries": "GetLogEntries",
+            "logs.categories": "GetLogCategories", "logs.get_verbosity": "GetVerbosity",
+            "logs.set_verbosity": "SetVerbosity", "entities.describe_world": "DescribeWorld",
+            "entities.list_prefabs": "ListPrefabs",
+        }
+        for alias, tool in commands.items():
+            with self.subTest(alias=alias):
+                route = ALIAS_ROUTES[alias][0]
+                self.assertEqual(route.tool, tool)
+                self.assertIn(tool, snapshot[route.toolset])
+                self.assertEqual(alias in READ_ONLY_TOOL_ROUTES, alias not in {
+                    "input.apply", "logs.set_verbosity", "editor.show_object",
+                })
+                if alias.startswith("logs."):
+                    self.assertEqual(route.toolset, "Engine.LogSubsystem")
+                    self.assertEqual(ALIAS_ROUTES[alias][1][:2], ("ConsoleToolset.LogsToolset", tool))
+        self.assertEqual(ALIAS_ROUTES["verse.search"][0].adapter, "verse_defaults")
+        self.assertEqual(default_deadline_s("input.apply"), 120.0)
+
     def test_snapshot_coverage(self):
-        self.assertEqual(len(ALIAS_ROUTES), 76)
+        self.assertEqual(len(ALIAS_ROUTES), 91)
         self.assertEqual(set(RETIRED_ALIASES), {"widgets.describe"})
         for revision, snapshot in POLICY_SNAPSHOTS.items():
             resolved = {
@@ -257,6 +290,8 @@ class CapabilityTests(unittest.TestCase):
             }
             if "42.40" in revision:
                 self.assertLessEqual(_RESOLVED_42, resolved)
+            elif "43.00" in revision:
+                self.assertEqual(set(ALIAS_ROUTES) - resolved, set(RETIRED_ALIASES) | _ONLY_44)
             else:
                 self.assertEqual(set(ALIAS_ROUTES) - resolved, set(RETIRED_ALIASES))
 
