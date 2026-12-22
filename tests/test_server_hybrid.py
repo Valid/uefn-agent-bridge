@@ -351,6 +351,17 @@ class NativeSafetyTests(unittest.TestCase):
                     pending.poll()["log_evidence"]["lines"], ["VerseBuild: SUCCESS -- Build complete."]
                 )
 
+    def test_mcp_fallback_never_flushes_off_the_editor_thread(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+            server.unreal, "Paths", create=True
+        ) as paths, mock.patch.object(server.unreal, "log_flush", create=True) as flush:
+            paths.project_log_dir.return_value = folder
+            (Path(folder) / "UnrealEditorFortnite.log").touch()
+            fallback = server.run_command("session.start", {})
+            flush.assert_called_once()
+            self.assertIn("log_evidence", server._execute_mcp_fallback(fallback))
+            flush.assert_called_once()
+
     def test_input_without_a_client_says_what_to_pass(self):
         lost = "Toolset InputToolset.InputToolset uses instance dispatch but its dispatch target could not be resolved."
         for toolset, hinted in (("InputToolset.InputToolset", True), ("Other.OtherToolset", False)):

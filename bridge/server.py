@@ -386,7 +386,6 @@ def _log_offset() -> Optional[Tuple[Path, int]]:
 def _add_log_evidence(response: dict, offset: Optional[Tuple[Path, int]]) -> None:
     if offset is None:
         return
-    _flush_log()
     try:
         log, start = offset
         with log.open("rb") as stream:
@@ -492,6 +491,9 @@ class _PendingRegistryCall:
                 response["argument_notes"] = self.argument_notes
             if not response.get("outcome_unknown"):
                 _record_verse_result(self.command, self.toolset_name, self.tool_name, response["ok"])
+                # Here, not in _add_log_evidence: the MCP fallback calls that from an HTTP worker thread.
+                if self.log_offset is not None:
+                    _flush_log()
                 _add_log_evidence(response, self.log_offset)
         return response
 
