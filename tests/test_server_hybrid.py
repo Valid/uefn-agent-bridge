@@ -319,6 +319,60 @@ class NativeSafetyTests(unittest.TestCase):
                 "VerseBuild: Error: a.verse(2,1): Script error 3506",
             ])
 
+    def test_log_evidence_keeps_a_late_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "UnrealEditorFortnite.log"
+            noise = [f"LogValkyrie: Step {n}" for n in range(10)]
+            noise += [f"EditorErrors: Warning: Saving illegal placeholder object {n}" for n in range(60)]
+            failure = "LogValkyrie: Unable to play: Some assets must be resaved before upload."
+            log.write_text("\n".join([*noise, failure, "LogValkyrie: Step 60"]), encoding="utf-8")
+            response = {}
+            server._add_log_evidence(response, (log, 0))
+            self.assertEqual(response["log_evidence"]["lines"], [*noise[:24], failure])
+            errors = [f"VerseBuild: Error: a.verse({n},1)" for n in range(60)]
+            log.write_text("\n".join([*noise, *errors, failure]), encoding="utf-8")
+            server._add_log_evidence(response, (log, 0))
+            self.assertEqual(response["log_evidence"]["lines"], [*noise[:10], *errors[:7], *errors[-7:], failure])
+
+    def test_log_evidence_ignores_lines_logged_before_the_call(self):
+        self.expose(VS, "BuildAll")
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+            server.unreal, "Paths", create=True
+        ) as paths:
+            paths.project_log_dir.return_value = folder
+            log = Path(folder) / "UnrealEditorFortnite.log"
+            log.touch()
+            unwritten = ["Error from an earlier call\n"]
+
+            def flush():
+                with log.open("a", encoding="utf-8") as stream:
+                    stream.writelines(unwritten)
+                unwritten.clear()
+
+            with mock.patch.object(server.unreal, "log_flush", flush, create=True):
+                pending = server.run_command("verse.build", {})
+                unwritten.append("VerseBuild: SUCCESS -- Build complete.\n")
+                self.assertEqual(
+                    pending.poll()["log_evidence"]["lines"], ["VerseBuild: SUCCESS -- Build complete."]
+                )
+
+    def test_mcp_fallback_never_flushes_off_the_editor_thread(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+            server.unreal, "Paths", create=True
+        ) as paths, mock.patch.object(server.unreal, "log_flush", create=True) as flush:
+            paths.project_log_dir.return_value = folder
+            (Path(folder) / "UnrealEditorFortnite.log").touch()
+            fallback = server.run_command("session.start", {})
+            flush.assert_called_once()
+            self.assertIn("log_evidence", server._execute_mcp_fallback(fallback))
+            flush.assert_called_once()
+
+    def test_input_without_a_client_says_what_to_pass(self):
+        lost = "Toolset InputToolset.InputToolset uses instance dispatch but its dispatch target could not be resolved."
+        for toolset, hinted in (("InputToolset.InputToolset", True), ("Other.OtherToolset", False)):
+            pending = server._PendingRegistryCall(FakeAsyncResult(complete=True, error=lost), toolset, "ApplyInput", {})
+            self.assertEqual("session.list_clients" in pending.poll()["error"], hinted)
+
     def test_log_evidence_prefers_the_editor_log(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(
             server.unreal, "Paths", create=True

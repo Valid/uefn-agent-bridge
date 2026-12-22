@@ -96,7 +96,7 @@ In UEFN, choose `Tools > Execute Python Script` and select `bridge/server.py`.
 The Output Log should include:
 
 ```text
-[Bridge 12:34:56] Bridge v0.10.0 listening on http://127.0.0.1:9210
+[Bridge 12:34:56] Bridge v0.10.1 listening on http://127.0.0.1:9210
 [Bridge 12:34:56] 92 commands registered
 ```
 
@@ -361,6 +361,25 @@ Version 0.3.0 maps all 42 UEFN-specific tools shipped with UEFN v42 to stable br
 | Editor and assets | `editor.capture`, `editor.show_object`, `assets.capture` |
 | Logs | `logs.entries`, `logs.categories`, `logs.get_verbosity`, `logs.set_verbosity` |
 | Scene Graph | `entities.describe_world`, `entities.list_prefabs` |
+
+`input.apply` and `input.is_applied` run on a connected game client, never in the editor viewport. Start a session, take
+`clientId` from `session.list_clients`, and pass it as `client_id` next to `request` (checked on 44.10):
+
+```json
+{
+  "command": "input.apply",
+  "params": {
+    "client_id": "<clientId>",
+    "request": {
+      "entries": [{"key": {"keyName": "W"}, "value": {"x": 1, "y": 0, "z": 0}}],
+      "durationSeconds": 3
+    }
+  }
+}
+```
+
+The reply comes after the hold ends, with `heldTicks` and the input actions the key maps to in `mappedTo`. Calls run one
+at a time, so `input.is_applied` cannot see a key that `input.apply` is holding.
 
 ### UEFN 44.x routes
 

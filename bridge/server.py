@@ -112,7 +112,7 @@ MAX_REQUEST_BYTES = 16 * 1024 * 1024
 POLL_SLEEP_S = 0.015           # ~66 Hz polling
 HISTORY_CAP = 500              # max entries in command history
 LOG_CAP = 300                  # max log ring entries
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 EXEC_QUIET_BUDGET_S = 120.0    # exec: Python with no sign of work for this long is stopped
 EXEC_MAX_BUDGET_S = 86400.0
 EXEC_LONG_NATIVE_S = 1.0       # a native call this long counts as work, whatever it is
@@ -357,11 +357,22 @@ class _RegistryOutcomeUnknown(RuntimeError):
 
 _LOG_COMMANDS = {"verse.build", "session.push_changes", "session.start", "session.start_game"}
 _LOG_MATCH = re.compile(r"Error|LogValkyrie|LoadingNewContent|VerseBuild|Validation", re.I)
+# Not a warning: the EditorErrors category logs one for every asset it saves with a problem.
+_LOG_FAILURE = re.compile(r"^(?!.*\bWarning:).*(\bError:|\bUnable to\b|\bfailed\b)", re.I)
 _LOG_PRIVATE = re.compile(r"token|password|secret|Authorization|AUTH_", re.I)
 _VERSE_WRITES = {"WriteFile", "Replace", "Move", "Delete", "Copy", "CreateDirectory"}
 
 
+def _flush_log() -> None:
+    """UEFN writes its log late: without this, a call's evidence starts with older lines and misses its last ones."""
+    try:
+        unreal.log_flush()
+    except Exception:
+        pass
+
+
 def _log_offset() -> Optional[Tuple[Path, int]]:
+    _flush_log()
     try:
         directory = Path(unreal.Paths.project_log_dir())
         # UEFN writes Lore.log and cef3.log next to its own log, often later.
@@ -384,14 +395,17 @@ def _add_log_evidence(response: dict, offset: Optional[Tuple[Path, int]]) -> Non
             # A partial line might contain a sensitive marker beyond the read limit.
             if stream.tell() < os.fstat(stream.fileno()).st_size:
                 data = data[:data.rfind(b"\n") + 1]
-        lines = []
-        for line in data.decode("utf-8", errors="replace").splitlines():
+        failures, others = [], []
+        for number, line in enumerate(data.decode("utf-8", errors="replace").splitlines()):
             # Verse warnings repeat by the hundred and would crowd out the errors; verse.diagnostics has them.
             if _LOG_MATCH.search(line) and not _LOG_PRIVATE.search(line) and "VerseBuild: Warning" not in line:
-                lines.append(line[:300])
-                if len(lines) == 25:
-                    break
-        response["log_evidence"] = {"log": str(log), "lines": lines}
+                (failures if _LOG_FAILURE.search(line) else others).append((number, line[:300]))
+        # One push logs hundreds of routine lines before the error that stopped it, so failures get the room first.
+        # Of many failures the first ones and the last ones, which say what finally stopped the call.
+        room = 25 - min(len(others), 10)
+        kept = failures if len(failures) <= room else failures[:room // 2] + failures[room // 2 - room:]
+        kept += others[:25 - len(kept)]
+        response["log_evidence"] = {"log": str(log), "lines": [line for _, line in sorted(kept)]}
     except Exception:
         pass  # Evidence is optional, even if the file rotates during a call.
 
@@ -480,6 +494,9 @@ class _PendingRegistryCall:
                 response["argument_notes"] = self.argument_notes
             if not response.get("outcome_unknown"):
                 _record_verse_result(self.command, self.toolset_name, self.tool_name, response["ok"])
+                # Here, not in _add_log_evidence: the MCP fallback calls that from an HTTP worker thread.
+                if self.log_offset is not None:
+                    _flush_log()
                 _add_log_evidence(response, self.log_offset)
         return response
 
@@ -521,6 +538,11 @@ class _PendingRegistryCall:
             }
         if error:
             error_text = str(error)
+            if self.toolset_name.endswith("InputToolset") and "dispatch target" in error_text:
+                error_text += (
+                    " Input runs on a connected game client: start a session, then pass the clientId from "
+                    "session.list_clients as client_id, next to request."
+                )
             return {
                 "ok": False,
                 "route": "toolset_registry",
