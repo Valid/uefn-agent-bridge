@@ -322,12 +322,17 @@ class NativeSafetyTests(unittest.TestCase):
     def test_log_evidence_keeps_a_late_failure(self):
         with tempfile.TemporaryDirectory() as folder:
             log = Path(folder) / "UnrealEditorFortnite.log"
-            noise = [f"LogValkyrie: Step {n}" for n in range(60)]
+            noise = [f"LogValkyrie: Step {n}" for n in range(10)]
+            noise += [f"EditorErrors: Warning: Saving illegal placeholder object {n}" for n in range(60)]
             failure = "LogValkyrie: Unable to play: Some assets must be resaved before upload."
             log.write_text("\n".join([*noise, failure, "LogValkyrie: Step 60"]), encoding="utf-8")
             response = {}
             server._add_log_evidence(response, (log, 0))
             self.assertEqual(response["log_evidence"]["lines"], [*noise[:24], failure])
+            errors = [f"VerseBuild: Error: a.verse({n},1)" for n in range(60)]
+            log.write_text("\n".join([*noise, *errors, failure]), encoding="utf-8")
+            server._add_log_evidence(response, (log, 0))
+            self.assertEqual(response["log_evidence"]["lines"], [*noise[:10], *errors[:7], *errors[-7:], failure])
 
     def test_log_evidence_ignores_lines_logged_before_the_call(self):
         self.expose(VS, "BuildAll")

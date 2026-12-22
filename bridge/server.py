@@ -357,7 +357,8 @@ class _RegistryOutcomeUnknown(RuntimeError):
 
 _LOG_COMMANDS = {"verse.build", "session.push_changes", "session.start", "session.start_game"}
 _LOG_MATCH = re.compile(r"Error|LogValkyrie|LoadingNewContent|VerseBuild|Validation", re.I)
-_LOG_FAILURE = re.compile(r"Error|Unable to|failed", re.I)
+# Not a warning: the EditorErrors category logs one for every asset it saves with a problem.
+_LOG_FAILURE = re.compile(r"^(?!.*\bWarning:).*(\bError:|\bUnable to\b|\bfailed\b)", re.I)
 _LOG_PRIVATE = re.compile(r"token|password|secret|Authorization|AUTH_", re.I)
 _VERSE_WRITES = {"WriteFile", "Replace", "Move", "Delete", "Copy", "CreateDirectory"}
 
@@ -400,7 +401,9 @@ def _add_log_evidence(response: dict, offset: Optional[Tuple[Path, int]]) -> Non
             if _LOG_MATCH.search(line) and not _LOG_PRIVATE.search(line) and "VerseBuild: Warning" not in line:
                 (failures if _LOG_FAILURE.search(line) else others).append((number, line[:300]))
         # One push logs hundreds of routine lines before the error that stopped it, so failures get the room first.
-        kept = failures[:25 - min(len(others), 10)]
+        # Of many failures the first ones and the last ones, which say what finally stopped the call.
+        room = 25 - min(len(others), 10)
+        kept = failures if len(failures) <= room else failures[:room // 2] + failures[room // 2 - room:]
         kept += others[:25 - len(kept)]
         response["log_evidence"] = {"log": str(log), "lines": [line for _, line in sorted(kept)]}
     except Exception:
