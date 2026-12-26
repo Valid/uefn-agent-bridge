@@ -96,7 +96,7 @@ In UEFN, choose `Tools > Execute Python Script` and select `bridge/server.py`.
 The Output Log should include:
 
 ```text
-[Bridge 12:34:56] Bridge v0.10.1 listening on http://127.0.0.1:9210
+[Bridge 12:34:56] Bridge v0.10.2 listening on http://127.0.0.1:9210
 [Bridge 12:34:56] 92 commands registered
 ```
 
@@ -406,7 +406,7 @@ Use `toolsets.describe` before the first unfamiliar call. Epic's JSON schema is 
 
 ## Generic Creator Toolsets
 
-The bridge pins local routing to `UEFN-v42.40-CL-59247843` (29 toolsets, 386 tools), `UEFN-v43.00-CL-59596594` (54 toolsets, 819 tools) and `UEFN-v44.10-CL-61568780` (106 toolsets, 1,646 tools). Local calls require both a policy entry and a live registry match. Explicit denials override every pin. The 44.10 pin allows Python symbol lookup and help while excluding `execute_python` and `ProgrammaticToolset`. Use the bridge's `exec` for scripting.
+The bridge pins local routing to `UEFN-v42.40-CL-59247843` (29 toolsets, 386 tools), `UEFN-v43.00-CL-59596594` (54 toolsets, 819 tools) and `UEFN-v44.10-CL-61568780` (106 toolsets, 1,646 tools). Local calls require both a policy entry and a live registry match. Explicit denials override every pin and hold on every route: `toolsets.call`, the MCP fallback and `mcp.call` all refuse a denied tool (revision control check-in and sync, project open and close, editor exit, team changes, Fab installs), while a tool the pins do not know yet can still fall back to MCP. The 44.10 pin allows Python symbol lookup and help while excluding `execute_python` and `ProgrammaticToolset`. Use the bridge's `exec` for scripting.
 
 | Command | Purpose |
 |---|---|

@@ -73,7 +73,12 @@ try:
         route_candidates,
         short_tool_name,
     )
-    from .uefn_tool_policy import POLICY_SNAPSHOTS, UEFN_TOOL_POLICY_REVISION, check_tool_guards
+    from .uefn_tool_policy import (
+        POLICY_SNAPSHOTS,
+        UEFN_TOOL_POLICY_REVISION,
+        check_not_denied,
+        check_tool_guards,
+    )
     from .safety import _editor_modals, bridge_token, port_owner
     from . import updates
 except ImportError:
@@ -96,6 +101,7 @@ except ImportError:
     from uefn_tool_policy import (  # type: ignore
         POLICY_SNAPSHOTS,
         UEFN_TOOL_POLICY_REVISION,
+        check_not_denied,
         check_tool_guards,
     )
     from safety import _editor_modals, bridge_token, port_owner  # type: ignore
@@ -112,7 +118,7 @@ MAX_REQUEST_BYTES = 16 * 1024 * 1024
 POLL_SLEEP_S = 0.015           # ~66 Hz polling
 HISTORY_CAP = 500              # max entries in command history
 LOG_CAP = 300                  # max log ring entries
-VERSION = "0.10.1"
+VERSION = "0.10.2"
 EXEC_QUIET_BUDGET_S = 120.0    # exec: Python with no sign of work for this long is stopped
 EXEC_MAX_BUDGET_S = 86400.0
 EXEC_LONG_NATIVE_S = 1.0       # a native call this long counts as work, whatever it is
@@ -1246,6 +1252,7 @@ def _execute_mcp_fallback(
             )
         elif fallback.operation == "call":
             toolset_name, tool_name = _pick_mcp_route(client, fallback, timeout_s)
+            check_not_denied(toolset_name, tool_name)
             adapter = fallback.adapters.get((toolset_name, tool_name))
             result = client.call_tool(
                 toolset_name,
