@@ -554,7 +554,9 @@ Local routing requires a live registry match and a policy entry from
 `UEFN-v42.40-CL-59247843` (29 toolsets, 386 tools),
 `UEFN-v43.00-CL-59596594` (54 toolsets, 819 tools) or
 `UEFN-v44.10-CL-61568780` (106 toolsets, 1,646 tools). Explicit denials
-include `ProgrammaticToolset` and `PythonScriptingTools.execute_python`.
+include `ProgrammaticToolset` and `PythonScriptingTools.execute_python`. A
+denied tool is refused on every route, `mcp.call` and the MCP fallback
+included; do not retry it another way.
 
 Check `status.routing.editor` for the build, registry fingerprint, policy
 match and unresolved or retired aliases. On 44.x, aliases try

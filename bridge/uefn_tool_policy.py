@@ -1516,6 +1516,29 @@ def is_tool_allowed(toolset_name: str, tool_name: str) -> bool:
     )
 
 
+_DENIED_TOOLSETS_FOLDED = frozenset(name.casefold() for name in DENIED_TOOLSETS)
+_DENIED_TOOLS_FOLDED = frozenset(
+    (toolset.casefold(), tool.casefold()) for toolset, tool in DENIED_TOOLS
+)
+
+
+def check_not_denied(toolset_name: str, tool_name: str) -> None:
+    """Refuse a denied tool on every route, UEFN's own MCP server included.
+
+    A tool missing from the pins is only unknown and may still fall back to
+    MCP. Names compare without case because Unreal's own names do.
+    """
+    short_name = short_tool_name(toolset_name, tool_name)
+    if short_name is None:
+        return
+    toolset = toolset_name.casefold()
+    if toolset in _DENIED_TOOLSETS_FOLDED or (toolset, short_name.casefold()) in _DENIED_TOOLS_FOLDED:
+        raise ValueError(
+            f"'{toolset_name}.{short_name}' is on the bridge's deny list, so it runs "
+            "on no route. Use exec for Python; leave anything else to a person in the editor."
+        )
+
+
 SAVE_ALL_GUARDED_TOOLS = frozenset({
     ("EditorToolset.AssetToolset", "SaveAsset"),
     ("editor_toolset.toolsets.asset.AssetTools", "save_assets"),
@@ -1568,6 +1591,7 @@ def check_tool_guards(
     confirm_delete: bool = False,
 ) -> None:
     """Apply the same pre-dispatch guards to native aliases, registry and MCP calls."""
+    check_not_denied(toolset_name, tool_name)
     check_unscoped_save(toolset_name, tool_name, arguments, allow_save_all)
     short_name = short_tool_name(toolset_name, tool_name)
     if toolset_name == "EditorToolset.AssetToolset" and short_name == "FindAssets":

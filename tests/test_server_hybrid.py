@@ -671,6 +671,42 @@ class HybridServerTests(unittest.TestCase):
         server._cmd_mcp_call(asset_tools, "save_assets", {}, allow_save_all=True)
         self.assertEqual(len(client.calls), 1)
 
+    def test_denied_tools_are_refused_on_every_route(self):
+        client = mock.Mock()
+        server._mcp_client = client
+        control = "ValkyrieEditor.ValkyrieRevisionControl"
+        denied = [
+            (control, "CheckIn"),
+            (control, control + ".CheckIn"),
+            (control.lower(), "checkin"),
+            ("Forge.ForgeToolset", "Anything"),
+        ]
+        for toolset, tool in denied:
+            for name in ("toolsets.call", "mcp.call"):
+                with self.subTest(command=name, toolset=toolset, tool=tool):
+                    with self.assertRaisesRegex(ValueError, "deny list"):
+                        server.run_command(name, {"toolset_name": toolset, "tool_name": tool})
+        # The fallback itself has the last word, whichever call built it.
+        response = server._execute_mcp_fallback(
+            server._MCPFallback("call", toolset_name=control, tool_name="CheckIn")
+        )
+        self.assertFalse(response["ok"])
+        self.assertIn("deny list", response["error"])
+        self.assertEqual(FakeRegistry.calls, [])
+        client.call_tool.assert_not_called()
+
+    def test_tools_beside_a_denied_one_still_run(self):
+        client = mock.Mock()
+        client.call_tool.return_value = {"returnValue": True}
+        server._mcp_client = client
+        control = "ValkyrieEditor.ValkyrieRevisionControl"
+        # A tool newer than the pins is unknown, not denied, so it still goes to MCP.
+        fallback = server._cmd_toolsets_call(control, "SomeNewerTool")
+        self.assertIsInstance(fallback, server._MCPFallback)
+        self.assertTrue(server._execute_mcp_fallback(fallback)["ok"])
+        server._cmd_mcp_call("EditorToolset.EditorAppToolset", "GetSelectedActors")
+        self.assertEqual(client.call_tool.call_count, 2)
+
     def test_43_route_runs_the_42_toolset_on_a_42_editor(self):
         pending = server._start_local_tool_call(
             "ValkyrieFortniteToolset.SessionToolset", "GetSessionStatus", {}
