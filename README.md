@@ -81,6 +81,20 @@ pip install uefn-agent-bridge
 uefn-agent-bridge install "C:/path/to/MyProject" --auto-start
 ```
 
+For command parameters, `call COMMAND` accepts an inline JSON object (default
+`{}`), `@path/to/params.json` for a UTF-8 JSON file, or `-` to read JSON from stdin.
+File input avoids shell quoting for multiline code. For example, in PowerShell:
+
+```powershell
+@{ code = "print('hello from UEFN')" } | ConvertTo-Json | Set-Content -Encoding utf8 params.json
+uefn-agent-bridge call exec '@params.json'
+# Or pipe a JSON object without creating a file:
+@{ limit = 3 } | ConvertTo-Json | uefn-agent-bridge call actors.list -
+```
+
+Files may include a UTF-8 BOM, as written by Windows PowerShell. Invalid JSON,
+non-object values, and unreadable input exit with code 2 before contacting UEFN.
+
 Restart UEFN after installing, then check the connection:
 
 ```bash
